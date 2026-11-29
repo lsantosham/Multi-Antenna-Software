@@ -1,0 +1,11 @@
+menu "Multi_Ant SPI test protocol"
+
+    config STP_SPI_MODE
+        int "SPI mode (CPOL/CPHA) used on the main bus"
+        range 0 3
+        default 0
+        help
+            Must be the same in the master and transceiver builds.
+            Mode 0 = clock idles low, data sampled on the rising edge.
+
+endmenu

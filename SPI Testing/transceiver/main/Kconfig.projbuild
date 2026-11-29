@@ -1,0 +1,15 @@
+menu "Multi_Ant transceiver"
+
+    config XCVR_NODE_ID
+        int "Transceiver number (1-4), 0 = don't care"
+        range 0 4
+        default 0
+        help
+            Optional. If you build each transceiver with its own number
+            (matching Transceiver-1..4 / CS1..CS4 on the schematic), the
+            master checks that the transceiver answering on CSn reports
+            node id n. That catches swapped or crossed chip-select lines.
+            Leave at 0 to flash the same image onto all four boards; the
+            master then identifies each one by its MAC address instead.
+
+endmenu

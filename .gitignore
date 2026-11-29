@@ -1,0 +1,13 @@
+# ESP-IDF build output and generated config
+build/
+sdkconfig
+sdkconfig.old
+dependencies.lock
+managed_components/
+merged.bin
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+*.swp
