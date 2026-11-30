@@ -135,6 +135,16 @@ python tools/csi_monitor.py --replay run1.csv           # look at a saved run la
 - How many AP packets were captured by all four. You need these packets for multi-antenna processing.
 - **Common-phase spread vs T1 (exploratory).** For packets every transceiver caught, this is how much the phase offset between two receivers wobbles from packet to packet. Receivers locked to a shared reference, like your 40 MHz co-clock, should give a small, steady value. Free-running receivers give a large one: about 34° in the synthetic test. Treat it as a first look, not pass/fail. The ESP32-S3's own per-packet processing (frequency-offset correction, gain changes) may add phase noise even when the clocks are shared. Compare it with one transceiver's clock deliberately disturbed before reading much into it.
 
+### Over time
+
+To see how each transceiver's CSI changes over time, use `../CSI over SPI/tools/csi_timeline.py`. It reads the logs that `csi_monitor.py --log` saves, for example:
+
+```bash
+python "../CSI over SPI/tools/csi_timeline.py" --replay run1.csv --whole
+```
+
+It shows a scrolling waterfall of amplitude per subcarrier for each transceiver, plus RSSI over time. See the `CSI over SPI` README for the options.
+
 ## Suggested test sequence
 
 1. **One transceiver first.** Flash the AP and Transceiver-1. Expect `PASS` and about 100 % rx within a few seconds.

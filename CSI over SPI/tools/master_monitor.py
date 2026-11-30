@@ -235,7 +235,7 @@ class State:
                     prev = self.link_prev.get(n, lk)
                     d = {k: lk[k] - prev[k] for k in lk}
                     part += (f" | SPI bad {d['replies_bad']} noreply {d['no_reply']} "
-                             f"resend {d['xcvr_resends']} drops {lk['xcvr_buffer_drops']}+{lk['master_usb_drops']}")
+                             f"resend {d['xcvr_resends']} drops {d['xcvr_buffer_drops']}+{d['master_usb_drops']}")
                     self.link_prev[n] = lk
                 out.append(part)
                 self.win[n] = []

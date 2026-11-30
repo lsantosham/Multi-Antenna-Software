@@ -137,6 +137,40 @@ python tools/master_monitor.py --replay run1.csv           # look at a saved run
 
 The report also includes the packets-captured-by-all count and the exploratory common-phase spread from `CSI Testing`.
 
+### Watching CSI change over time: `csi_timeline.py`
+
+`tools/csi_timeline.py` draws a scrolling **waterfall** for each transceiver:
+
+- **Waterfalls (one per transceiver):** x = time, y = subcarrier (−28…28), colour = amplitude |H|. A blank column is a packet that transceiver didn't receive.
+- **Bottom panels:** RSSI and |H| at one chosen subcarrier, one line per transceiver.
+
+The time axis comes from the AP's packet numbers, so all transceivers line up packet-for-packet. The script reads both log formats: the master stream (`CSX` lines) and the direct transceiver logs from `CSI Testing` (`CSI` lines).
+
+```bash
+python tools/csi_timeline.py COM9                                   # live, through the master (USB6)
+python tools/csi_timeline.py COM5 COM6 --names T1 T3                # live, transceivers on CSI Testing firmware
+python tools/csi_timeline.py --replay run1.csv --speed 4            # replay a log, scrolling, 4x real time
+python tools/csi_timeline.py --replay run1.csv --whole              # whole log as one image (zoom/pan)
+python tools/csi_timeline.py --replay run1.csv --whole --start 60 --end 120 --snapshot part.png
+```
+
+| Option | What it does |
+|---|---|
+| `--window 10` | Seconds shown while scrolling. |
+| `--scale raw` | Plain amplitude (the default). |
+| `--scale norm` | Divides each packet by its own mean. This removes the receiver's automatic gain changes, which in raw mode appear as alternating bright and dark columns, leaving only the channel's shape. Best for watching movement. |
+| `--scale db` | Amplitude in decibels. |
+| `--subcarrier 10` | Which subcarrier the bottom panel tracks. |
+| `--smooth 10` | Moving average, in packets, for the two line panels. `1` turns it off. |
+
+![Whole-run view of the CSI Testing log (T1 and T3, 10 minutes)](docs/csi_timeline_whole_example.png)
+
+*Real data: the 10-minute `CSI Testing/run1.csv` run, shown with `--whole`.*
+
+![Scrolling view of the CSI over SPI log, --scale norm](docs/csi_timeline_scrolling_example.png)
+
+*Real data: the last 10 s of `CSI over SPI/run1.csv` with `--scale norm`. The many blank columns are packets lost on the master's USB output in that run. The SPI link itself was clean.*
+
 ### LEDs
 
 | LED | Pattern | Meaning |
