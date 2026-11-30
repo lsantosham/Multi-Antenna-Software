@@ -1,0 +1,16 @@
+menu "CSI test access point"
+
+    config CSIT_AP_SOFTAP
+        bool "Also run a visible SoftAP"
+        default y
+        help
+            Runs an open access point on the test channel alongside the test
+            packets, so phones/laptops can see and join it. The test packets
+            themselves come from the STA interface and do not depend on it.
+
+    config CSIT_AP_SSID
+        string "SoftAP SSID"
+        depends on CSIT_AP_SOFTAP
+        default "MultiAnt-CSI-AP"
+
+endmenu

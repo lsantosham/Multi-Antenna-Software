@@ -1,0 +1,16 @@
+menu "Multi_Ant transceiver CSI test"
+
+    config XCVR_NODE_ID
+        int "Transceiver number (1-4), 0 = name by MAC"
+        range 0 4
+        default 0
+        help
+            Shown in every output line as T1..T4. Leave at 0 to flash one image
+            onto all four; each then names itself by the last 4 hex digits of
+            its MAC address.
+
+    config CSIT_AUTO_CHANNEL
+        bool "Search channels 1-13 if the test AP isn't heard"
+        default y
+
+endmenu

@@ -6,7 +6,8 @@ The software is built up in steps, one board feature at a time. Each folder is a
 
 | Folder | Status | Purpose |
 |---|---|---|
-| [`SPI Testing/`](SPI%20Testing/) | v1 | Bring-up test of the main SPI bus (master ↔ 4 transceivers): shorts, chip-select isolation, clock sweep, turnaround and stress tests. |
+| [`SPI Testing/`](SPI%20Testing/) | v1, passed on V1.1 hardware | Bring-up test of the main SPI bus (master ↔ 4 transceivers): shorts, chip-select isolation, clock sweep, turnaround and stress tests. |
+| [`CSI Testing/`](CSI%20Testing/) | v1 | Checks each transceiver receives CSI correctly from an external ESP32-S3 test access point, plus a PC script to view all four live. |
 
 Target hardware: Multi_Ant V1.1. Toolchain: ESP-IDF v5.3+.
 

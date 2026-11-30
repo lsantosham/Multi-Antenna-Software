@@ -1,0 +1,19 @@
+menu "Multi_Ant CSI test"
+
+    config CSIT_CHANNEL
+        int "Wi-Fi channel (1-13)"
+        range 1 13
+        default 6
+        help
+            Channel the test access point transmits on. The transceivers start
+            listening here; if they hear nothing they search channels 1-13
+            (see CSIT_AUTO_CHANNEL in the transceiver build).
+
+    config CSIT_RATE_HZ
+        int "Test packets per second sent by the access point"
+        range 1 1000
+        default 100
+        help
+            100 matches the planned 100 CSI frames/s per transceiver.
+
+endmenu
