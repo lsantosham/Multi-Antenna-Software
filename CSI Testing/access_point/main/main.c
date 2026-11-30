@@ -36,9 +36,9 @@ static const uint8_t BCAST[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
 static TaskHandle_t s_tx_task;
 static volatile uint32_t s_sent_ok, s_sent_fail, s_queue_fail;
 
-static void send_cb(const uint8_t *mac, esp_now_send_status_t status)
+static void send_cb(const esp_now_send_info_t *tx_info, esp_now_send_status_t status)
 {
-    (void)mac;
+    (void)tx_info;
     if (status == ESP_NOW_SEND_SUCCESS) {
         s_sent_ok++;
     } else {
@@ -98,13 +98,13 @@ static void wifi_init(void)
         },
     };
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap));
-    ESP_ERROR_CHECK(esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20));
+    ESP_ERROR_CHECK(esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW20));
 #else
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
 #endif
     /* The MAC can only be changed while the interface is stopped. */
     ESP_ERROR_CHECK(esp_wifi_set_mac(WIFI_IF_STA, SENDER_MAC));
-    ESP_ERROR_CHECK(esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20));
+    ESP_ERROR_CHECK(esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW20));
     ESP_ERROR_CHECK(esp_wifi_start());
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
     ESP_ERROR_CHECK(esp_wifi_set_channel(CONFIG_CSIT_CHANNEL, WIFI_SECOND_CHAN_NONE));
