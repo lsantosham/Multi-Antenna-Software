@@ -1,0 +1,19 @@
+menu "Multi_Ant CSI over SPI link"
+
+    config CSIL_FRAME_LEN
+        int "SPI frame length (bytes, multiple of 4)"
+        range 512 4096
+        default 1024
+        help
+            Must match in the master and transceiver builds. 1024 bytes holds
+            3 HT20 CSI records (18 + 256 bytes each) plus the 100-byte
+            header and status block.
+
+    config CSIL_SPI_MODE
+        int "SPI mode"
+        range 0 3
+        default 0
+        help
+            Must match in the master and transceiver builds.
+
+endmenu

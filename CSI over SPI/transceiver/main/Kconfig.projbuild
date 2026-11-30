@@ -1,0 +1,16 @@
+menu "Multi_Ant transceiver (CSI over SPI)"
+
+    config XCVR_NODE_ID
+        int "Transceiver number (1-4), 0 = name by MAC"
+        range 0 4
+        default 0
+        help
+            Only used on this transceiver's own debug console. The master
+            names transceivers by chip select (T1..T4 = CS1..CS4) and checks
+            this number against it if you set it.
+
+    config CSIT_AUTO_CHANNEL
+        bool "Search channels 1-13 if the test AP isn't heard"
+        default y
+
+endmenu

@@ -1,0 +1,20 @@
+menu "Multi_Ant master (CSI over SPI)"
+
+    config CSIL_SPI_MHZ
+        int "SPI clock at boot (MHz)"
+        range 1 40
+        default 10
+        help
+            Pick something comfortably below the highest clean step your
+            SPI Testing sweep reported. Change at run time with `clock`.
+
+    config CSIL_POLL_HZ
+        int "Polls per second per transceiver"
+        range 10 1000
+        default 200
+        help
+            Each 1024-byte reply holds 3 HT20 records, so 200 polls/s can carry
+            up to 600 records/s per transceiver - plenty for 100 CSI/s with
+            room to catch up after a burst or a resend.
+
+endmenu
