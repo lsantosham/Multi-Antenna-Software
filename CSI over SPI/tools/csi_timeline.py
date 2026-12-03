@@ -13,13 +13,15 @@ Time comes from the test AP's packet numbers (seq / packets-per-second), not
 the PC clock, so all transceivers line up packet-for-packet and a packet a
 transceiver missed shows up as a blank column.
 
-Reads both formats:
-  - the master's stream / CSI over SPI logs  (CSX lines, hex)
+Reads every format:
+  - the master's binary stream and .bin logs (stream format 2, HT-LTF only)
+  - older master text streams / CSI over SPI .csv logs (CSX lines, hex)
   - transceiver raw streams / CSI Testing logs (CSI lines, decimal)
 
 Examples
-  Live, through the master (USB6):
+  Live, through the master (USB6), optionally saving a log:
       python csi_timeline.py COM9
+      python csi_timeline.py COM9 --log run2.bin
   Live, transceivers plugged in directly (CSI Testing firmware):
       python csi_timeline.py COM5 COM6 --names T1 T3
   Replay a saved log, scrolling (optionally faster than real time):
@@ -31,7 +33,7 @@ Examples
 Options worth knowing: --window (seconds shown while scrolling), --scale
 (raw | norm | db), --subcarrier (which one the bottom panel tracks).
 
-Needs: pip install pyserial numpy matplotlib
+Needs: pip install pyserial numpy matplotlib, and csi_stream.py in this folder.
 """
 import argparse
 import collections
@@ -43,6 +45,8 @@ import time
 import warnings
 
 import numpy as np
+
+import csi_stream
 
 KS = list(range(-28, 29))                         # rows of the image, DC (0) left blank
 HT_USED = [k for k in KS if k != 0]
@@ -66,15 +70,13 @@ def _amp_from_ht(ht_bytes):
 
 def parse_line(line, label=None):
     """Return (name, seq, rssi, amp57) for a CSI capture line, else None."""
-    if line.startswith("CSX,"):                    # master stream: hex
-        p = line.split(",")
-        if len(p) != 15:
+    if line.startswith(("CSH,", "CSX,")):          # master stream: hex
+        r = csi_stream.ht_bytes_from_record(line)
+        if r is None:
             return None
+        p, ht_raw = r
         try:
-            if int(p[12]) < 256:
-                return None
-            raw = np.frombuffer(bytes.fromhex(p[14][:512]), dtype=np.int8)
-            return p[1], int(p[2]), int(p[4]), _amp_from_ht(raw[128:256])
+            return p[1], int(p[2]), int(p[4]), _amp_from_ht(np.frombuffer(ht_raw, dtype=np.int8))
         except ValueError:
             return None
     if line.startswith("CSI,"):                    # transceiver raw: decimal
@@ -108,26 +110,8 @@ def ap_rate_from_line(line):
 
 
 def read_log_rows(path):
-    """Yield (host_time, label_or_None, line) from either log format."""
-    with open(path, encoding="ascii", errors="replace") as f:
-        header = f.readline().strip()
-        three = header.startswith("host_time,port_label")
-        for row in f:
-            row = row.rstrip("\n")
-            if three:
-                parts = row.split(",", 2)
-                if len(parts) != 3:
-                    continue
-                t, label, line = parts
-            else:
-                parts = row.split(",", 1)
-                if len(parts) != 2:
-                    continue
-                (t, line), label = parts, None
-            try:
-                yield float(t), label, line
-            except ValueError:
-                continue
+    """Yield (host_time, label_or_None, line) from any log format (.bin or .csv)."""
+    return csi_stream.read_log(path)
 
 
 # --------------------------------------------------------------------------
@@ -209,35 +193,47 @@ def colour_limits(img):
 # sources (live serial / replay)
 
 class SerialSource(threading.Thread):
-    def __init__(self, port, label, command, out_q):
+    def __init__(self, port, label, command, stop_command, out_q, logger=None):
         super().__init__(daemon=True)
-        self.port, self.label, self.command, self.out_q = port, label, command, out_q
+        self.port, self.label, self.out_q, self.logger = port, label, out_q, logger
+        self.command, self.stop_command = command, stop_command
+        self.decoder = csi_stream.StreamDecoder()     # binary frames and/or text lines
         self.done = threading.Event()
+        self.ser = None
 
     def run(self):
         import serial
         try:
-            ser = serial.Serial(self.port, 115200, timeout=0.2)
+            self.ser = ser = serial.Serial(self.port, 115200, timeout=0.05)
         except serial.SerialException as e:
             print(f"cannot open {self.port}: {e}")
             self.done.set()
             return
         time.sleep(0.3)
         ser.write(self.command)
-        buf = b""
         while True:
             try:
-                chunk = ser.read(16384)
+                chunk = ser.read(max(1, min(ser.in_waiting, 65536)))
             except serial.SerialException as e:
                 print(f"{self.port}: {e}")
                 self.done.set()
                 return
-            buf += chunk
-            while b"\n" in buf:
-                raw, buf = buf.split(b"\n", 1)
-                line = raw.decode("ascii", "replace").strip()
-                if line:
-                    self.out_q.put((time.time(), self.label, line))
+            if not chunk:
+                continue
+            t = time.time()
+            if self.logger:
+                self.logger.raw(t, chunk)
+            for line in self.decoder.feed(chunk):
+                if self.logger:
+                    self.logger.line(t, line)
+                self.out_q.put((t, self.label, line))
+
+    def stop(self):
+        try:
+            if self.ser:
+                self.ser.write(self.stop_command)
+        except Exception:
+            pass
 
 
 class ReplaySource(threading.Thread):
@@ -252,7 +248,7 @@ class ReplaySource(threading.Thread):
             if t_first is None:
                 t_first = t
             if t - t_first < self.start_s:
-                if line.startswith(("CSX", "CSI")) is False:
+                if not line.startswith(("CSX", "CSH", "CSI")):
                     self.out_q.put((t, label, line))       # still pick up rate info
                 continue
             if self.speed > 0:
@@ -363,11 +359,14 @@ def main():
     ap.add_argument("--smooth", type=int, default=10,
                     help="moving average (packets) for the two line panels; 1 = off (default 10)")
     ap.add_argument("--snapshot", help="save the figure to this image")
+    ap.add_argument("--log", help="live: also save the stream (FILE.bin = raw, compact; FILE.csv = text lines)")
     args = ap.parse_args()
     if args.subcarrier not in HT_USED:
         ap.error("--subcarrier must be -28..28, not 0")
     if not args.ports and not args.replay:
         ap.error("give serial port(s) or --replay FILE")
+    if args.log and (args.replay or len(args.ports) != 1):
+        ap.error("--log works live with one port (use master_monitor.py --replay X --log Y.csv to convert)")
 
     import matplotlib
     if args.snapshot and (args.whole or args.replay):
@@ -421,6 +420,7 @@ def main():
     # ---------------- scrolling mode (live or replay) ----------------
     q = queue.Queue()
     sources = []
+    logger = csi_stream.Logger(args.log) if args.log else None
     if args.replay:
         sources.append(ReplaySource(args.replay, q, 0 if args.snapshot else args.speed, args.start))
     else:
@@ -428,8 +428,11 @@ def main():
         labels = args.names or []
         for i, port in enumerate(args.ports):
             label = labels[i] if i < len(labels) else None
-            cmd = b"\r\nraw on\r\n" if direct else b"\r\nstream on\r\n"
-            sources.append(SerialSource(port, label, cmd, q))
+            if direct:
+                cmd, stop = b"\r\nraw on\r\n", b"\r\nraw off\r\n"
+            else:
+                cmd, stop = csi_stream.STREAM_CMD, csi_stream.STREAM_OFF_CMD
+            sources.append(SerialSource(port, label, cmd, stop, q, logger))
     for s in sources:
         s.start()
 
@@ -447,7 +450,7 @@ def main():
                 if r:
                     store.rate = r
                     rate_locked[0] = True
-            if not line.startswith(("CSX,", "CSI,", "STAT,", "LINK,", "#", "[")):
+            if not line.startswith(("CSX,", "CSH,", "CSI,", "STAT,", "LINK,", "MSTR,", "#", "[")):
                 print(f"[device] {line}")
             c = parse_line(line, label)
             if c:
@@ -505,6 +508,11 @@ def main():
         del anim
         if args.snapshot:
             art[0].savefig(args.snapshot, dpi=110)
+        for s in sources:
+            if hasattr(s, "stop"):
+                s.stop()
+        if logger:
+            logger.close()
     return 0
 
 

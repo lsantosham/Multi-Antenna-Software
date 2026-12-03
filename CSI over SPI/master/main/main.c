@@ -9,11 +9,14 @@
  * LEDs DEBUG1=GPIO1, DEBUG2=GPIO2.
  *
  * Without the PC script: one status line per transceiver per second.
- * With `stream on` (the PC script sends it): machine-readable lines
- *   CSX,...   one per CSI record (CSI bytes in hex)
- *   STAT,...  each transceiver's own once-a-second CSI checks
- *   LINK,...  SPI link counters per transceiver, once a second
- * Commands: stream on|off, clock <MHz>, poll <Hz>, status, info, help.
+ * With `stream on` (the PC scripts send it): binary frames (stream format 2,
+ * see stream_frame.h) - one per CSI record, each transceiver's once-a-second
+ * checks, its SPI link counters, and the master's own USB throughput. By
+ * default a record carries only the HT-LTF (128 bytes): about 160 bytes on the
+ * wire instead of ~580 for the old hex text line.
+ * `stream text` gives the old CSX/STAT/LINK text lines (format 1) instead.
+ * Commands: stream on|text|off, csi ht|full, clock <MHz>, poll <Hz>, status,
+ * info, help.
  *
  * LEDs: DEBUG1 fast flicker = CSI records arriving, 1 Hz = none.
  *       DEBUG2 solid = all 4 linked and PASS, slow blink = WARN or fewer
@@ -31,8 +34,11 @@
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "esp_console.h"
+#include "driver/usb_serial_jtag.h"
+#include "driver/usb_serial_jtag_vfs.h"
 #include "sdkconfig.h"
 #include "csil_link.h"
+#include "stream_frame.h"
 
 #define BUS1_HOST   SPI2_HOST
 #define PIN_MOSI1   11
@@ -46,6 +52,9 @@ static const int CS_PINS[NUM_XCVR] = { 10, 9, 8, 7 };
 #define ABSENT_AFTER    20      /* consecutive failed polls before backing off */
 #define ABSENT_EVERY    50      /* then poll it once every this many rounds */
 #define OUT_QUEUE_LEN   48
+#define USB_TX_BUF      16384   /* ~1/4 s of the full stream; the default is 256 */
+#define USB_RX_BUF      512
+#define USB_WAIT_MS     10      /* give up on a frame if the PC isn't reading */
 
 static const char *const VERDICT[] = { "PASS", "WARN", "FAIL" };
 
@@ -73,7 +82,9 @@ static csil_peer_t s_peer[NUM_XCVR];
 static volatile uint32_t s_fail_run[NUM_XCVR];
 static uint32_t s_last_window[NUM_XCVR];
 
-static volatile bool s_stream;
+typedef enum { STREAM_OFF, STREAM_BIN, STREAM_TEXT } stream_mode_t;
+static volatile uint8_t s_stream = STREAM_OFF;
+static volatile uint8_t s_layout = SF_LAYOUT_HT;
 static volatile uint32_t s_req_hz;       /* clock change request, 0 = none */
 static volatile uint32_t s_cur_hz = CONFIG_CSIL_SPI_MHZ * 1000000u;
 static volatile uint32_t s_poll_hz = CONFIG_CSIL_POLL_HZ;
@@ -258,21 +269,65 @@ static void print_stream_rec(int x, const csil_rec_hdr_t *h, const uint8_t *csi)
     fwrite(line, 1, n, stdout);
 }
 
+/* Binary frames: built and written only by the output task. */
+static uint8_t s_raw[SF_MAX_RAW];
+static uint8_t s_enc[SF_MAX_ENC];
+static uint32_t s_usb_bytes, s_usb_frames, s_usb_fail;
+
+static bool send_frame(size_t n)
+{
+    size_t m = sf_finish(s_raw, n, s_enc);
+    /* All-or-nothing copy into the driver's buffer, so console text can't
+     * end up in the middle of a frame. */
+    if (usb_serial_jtag_write_bytes(s_enc, m, pdMS_TO_TICKS(USB_WAIT_MS)) == (int)m) {
+        s_usb_bytes += m;
+        s_usb_frames++;
+        return true;
+    }
+    s_usb_fail++;
+    return false;
+}
+
+static void send_link_frames(void)
+{
+    for (int x = 0; x < NUM_XCVR; x++) {
+        const csil_peer_t *p = &s_peer[x];
+        sf_link_t l = {
+            .linked = linked(x) ? 1 : 0,
+            .c = { p->polls, p->replies_ok, p->replies_bad, p->no_reply, p->stale_replies,
+                   p->out_of_order, p->resyncs, p->records,
+                   p->status.polls_bad, p->status.resends, p->status.ring_drops, p->status.q_drops,
+                   s_host_drops[x] },
+        };
+        send_frame(sf_build_link(s_raw, (uint8_t)x, &l));
+    }
+}
+
 static void output_task(void *arg)
 {
     (void)arg;
     static msg_t m;
     uint32_t rec_count[NUM_XCVR] = {0}, rec_per_s[NUM_XCVR] = {0};
+    uint32_t q_peak = 0;
     int64_t next = esp_timer_get_time() + 1000000;
 
     for (;;) {
+        UBaseType_t waiting = uxQueueMessagesWaiting(s_out_q);
+        q_peak = waiting > q_peak ? waiting : q_peak;
         if (xQueueReceive(s_out_q, &m, pdMS_TO_TICKS(50)) == pdTRUE) {
+            uint8_t mode = s_stream;
             if (m.type == MSG_REC) {
                 rec_count[m.x]++;
-                if (s_stream) {
+                if (mode == STREAM_BIN) {
+                    if (!send_frame(sf_build_rec(s_raw, m.x, s_layout, &m.rec.h, m.rec.csi))) {
+                        s_host_drops[m.x]++;      /* counted with queue-full drops */
+                    }
+                } else if (mode == STREAM_TEXT) {
                     print_stream_rec(m.x, &m.rec.h, m.rec.csi);
                 }
-            } else if (s_stream) {
+            } else if (mode == STREAM_BIN) {
+                send_frame(sf_build_stat(s_raw, m.x, &m.stat));
+            } else if (mode == STREAM_TEXT) {
                 print_stream_stat(m.x, &m.stat);
             }
         }
@@ -282,11 +337,30 @@ static void output_task(void *arg)
                 rec_per_s[x] = rec_count[x];
                 rec_count[x] = 0;
             }
-            if (s_stream) {
+            uint8_t mode = s_stream;
+            if (mode == STREAM_BIN) {
+                send_link_frames();
+                sf_master_t mf = {
+                    .fmt_version = SF_FORMAT_VERSION,
+                    .layout = s_layout,
+                    .n_xcvr = NUM_XCVR,
+                    .uptime_ms = (uint32_t)(esp_timer_get_time() / 1000),
+                    .spi_hz = s_cur_hz,
+                    .poll_hz = s_poll_hz,
+                    .usb_bytes_1s = s_usb_bytes,
+                    .usb_frames_1s = s_usb_frames,
+                    .usb_fail_total = s_usb_fail,
+                    .q_peak = (uint16_t)q_peak,
+                    .q_len = OUT_QUEUE_LEN,
+                };
+                send_frame(sf_build_master(s_raw, &mf));
+            } else if (mode == STREAM_TEXT) {
                 print_stream_link();
             } else {
                 print_human(rec_per_s);
             }
+            s_usb_bytes = s_usb_frames = 0;
+            q_peak = 0;
             fflush(stdout);
         }
     }
@@ -328,13 +402,38 @@ static void led_task(void *arg)
 
 static int cmd_stream(int argc, char **argv)
 {
-    s_stream = (argc > 1) ? (strcmp(argv[1], "on") == 0 || strcmp(argv[1], "1") == 0) : !s_stream;
-    if (s_stream) {
-        printf("# stream on: CSX,T,seq,id_src,rssi,nf,sig_mode,mcs,cwb,stbc,channel,timestamp_us,len,fwi,hex | "
+    const char *a = argc > 1 ? argv[1] : (s_stream == STREAM_OFF ? "on" : "off");
+    if (strcmp(a, "on") == 0 || strcmp(a, "1") == 0 || strcmp(a, "bin") == 0) {
+        printf("# stream on: binary frames, format %u, %s (decode with tools/csi_stream.py)\n",
+               SF_FORMAT_VERSION, s_layout == SF_LAYOUT_HT ? "HT-LTF only" : "full CSI");
+        fflush(stdout);
+        s_stream = STREAM_BIN;
+    } else if (strcmp(a, "text") == 0) {
+        printf("# stream text: CSX,T,seq,id_src,rssi,nf,sig_mode,mcs,cwb,stbc,channel,timestamp_us,len,fwi,hex | "
                "STAT,... | LINK,...\n");
-    } else {
+        s_stream = STREAM_TEXT;
+    } else if (strcmp(a, "off") == 0 || strcmp(a, "0") == 0) {
+        s_stream = STREAM_OFF;
         printf("stream off\n");
+    } else {
+        printf("usage: stream on|text|off\n");
+        return 1;
     }
+    return 0;
+}
+
+static int cmd_csi(int argc, char **argv)
+{
+    if (argc > 1 && strcmp(argv[1], "ht") == 0) {
+        s_layout = SF_LAYOUT_HT;
+    } else if (argc > 1 && strcmp(argv[1], "full") == 0) {
+        s_layout = SF_LAYOUT_FULL;
+    } else {
+        printf("usage: csi ht|full   (now %s)\n", s_layout == SF_LAYOUT_HT ? "ht" : "full");
+        return 1;
+    }
+    printf("binary records carry %s\n", s_layout == SF_LAYOUT_HT
+           ? "the HT-LTF only (128 bytes)" : "the full CSI buffer (LLTF + HT-LTF, 256 bytes)");
     return 0;
 }
 
@@ -373,24 +472,80 @@ static int cmd_status(int argc, char **argv)
 static int cmd_info(int argc, char **argv)
 {
     (void)argc; (void)argv;
-    printf("Multi_Ant master: CSI over SPI v%u. Bus 1 MOSI=GPIO%d SCLK=GPIO%d MISO=GPIO%d, "
-           "CS1..4=GPIO%d,%d,%d,%d. SPI %.2f MHz mode %d, %d-byte frames, poll %" PRIu32 " Hz/transceiver.\n",
-           CSIL_FW_VERSION, PIN_MOSI1, PIN_SCLK1, PIN_MISO1, CS_PINS[0], CS_PINS[1], CS_PINS[2], CS_PINS[3],
-           s_cur_hz / 1e6, CONFIG_CSIL_SPI_MODE, CONFIG_CSIL_FRAME_LEN, s_poll_hz);
+    printf("Multi_Ant master: CSI over SPI v%u, PC stream format %u. Bus 1 MOSI=GPIO%d SCLK=GPIO%d MISO=GPIO%d, "
+           "CS1..4=GPIO%d,%d,%d,%d. SPI %.2f MHz mode %d, %d-byte frames, poll %" PRIu32 " Hz/transceiver. "
+           "Binary records: %s.\n",
+           CSIL_FW_VERSION, SF_FORMAT_VERSION, PIN_MOSI1, PIN_SCLK1, PIN_MISO1,
+           CS_PINS[0], CS_PINS[1], CS_PINS[2], CS_PINS[3],
+           s_cur_hz / 1e6, CONFIG_CSIL_SPI_MODE, CONFIG_CSIL_FRAME_LEN, s_poll_hz,
+           s_layout == SF_LAYOUT_HT ? "HT-LTF only" : "full CSI");
     return 0;
+}
+
+/* Our own line reader instead of the esp_console REPL: the REPL installs the
+ * USB driver with a 256-byte TX buffer, which is what held the old stream
+ * back. Typed characters are echoed unless the binary stream is on. */
+static void console_task(void *arg)
+{
+    (void)arg;
+    char line[80];
+    size_t n = 0;
+    for (;;) {
+        uint8_t c;
+        if (usb_serial_jtag_read_bytes(&c, 1, portMAX_DELAY) != 1) {
+            continue;
+        }
+        bool echo = s_stream != STREAM_BIN;
+        if (c == '\r' || c == '\n') {
+            if (n == 0) {
+                continue;
+            }
+            line[n] = 0;
+            n = 0;
+            if (echo) {
+                printf("\n");
+            }
+            int ret = 0;
+            esp_err_t e = esp_console_run(line, &ret);
+            if (e == ESP_ERR_NOT_FOUND) {
+                printf("unknown command '%s' - try help\n", line);
+            }
+            fflush(stdout);
+        } else if (c == 0x08 || c == 0x7f) {
+            if (n) {
+                n--;
+                if (echo) {
+                    printf("\b \b");
+                    fflush(stdout);
+                }
+            }
+        } else if (c >= 0x20 && c < 0x7f && n < sizeof(line) - 1) {
+            line[n++] = (char)c;
+            if (echo) {
+                putchar(c);
+                fflush(stdout);
+            }
+        }
+    }
 }
 
 static void console_start(void)
 {
-    esp_console_repl_t *repl = NULL;
-    esp_console_repl_config_t rc = ESP_CONSOLE_REPL_CONFIG_DEFAULT();
-    rc.prompt = "";
-    rc.max_cmdline_length = 64;
-    esp_console_dev_usb_serial_jtag_config_t hw = ESP_CONSOLE_DEV_USB_SERIAL_JTAG_CONFIG_DEFAULT();
-    ESP_ERROR_CHECK(esp_console_new_repl_usb_serial_jtag(&hw, &rc, &repl));
+    usb_serial_jtag_driver_config_t uc = {
+        .tx_buffer_size = USB_TX_BUF,
+        .rx_buffer_size = USB_RX_BUF,
+    };
+    ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&uc));
+    usb_serial_jtag_vfs_use_driver();       /* printf goes through the same driver */
+
+    esp_console_config_t cc = ESP_CONSOLE_CONFIG_DEFAULT();
+    cc.max_cmdline_length = 80;
+    ESP_ERROR_CHECK(esp_console_init(&cc));
     const esp_console_cmd_t cmds[] = {
-        { .command = "stream", .help = "Machine-readable stream for master_monitor.py", .hint = "[on|off]",
-          .func = cmd_stream },
+        { .command = "stream", .help = "Stream for the PC scripts: on = binary (format 2), text = old hex lines",
+          .hint = "[on|text|off]", .func = cmd_stream },
+        { .command = "csi",    .help = "What binary records carry: ht = HT-LTF only (default), full = whole buffer",
+          .hint = "ht|full", .func = cmd_csi },
         { .command = "clock",  .help = "SPI clock in MHz", .hint = "<MHz>", .func = cmd_clock },
         { .command = "poll",   .help = "Polls per second per transceiver", .hint = "<Hz>", .func = cmd_poll },
         { .command = "status", .help = "Print the status table now", .func = cmd_status },
@@ -400,7 +555,7 @@ static void console_start(void)
         ESP_ERROR_CHECK(esp_console_cmd_register(&cmds[i]));
     }
     ESP_ERROR_CHECK(esp_console_register_help_command());
-    ESP_ERROR_CHECK(esp_console_start_repl(repl));
+    xTaskCreate(console_task, "console", 4096, NULL, 3, NULL);
 }
 
 void app_main(void)
@@ -415,7 +570,7 @@ void app_main(void)
     console_start();
     printf("\n=== Multi_Ant master: CSI over SPI v%u ===\n", CSIL_FW_VERSION);
     cmd_info(0, NULL);
-    printf("One status line per transceiver per second. `stream on` for the PC script, `help` for more.\n");
+    printf("One status line per transceiver per second. `stream on` for the PC scripts, `help` for more.\n");
 
     xTaskCreatePinnedToCore(poll_task, "poll", 6144, NULL, configMAX_PRIORITIES - 3, NULL, 1);
     xTaskCreatePinnedToCore(output_task, "output", 6144, NULL, 4, NULL, 0);

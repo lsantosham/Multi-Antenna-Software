@@ -11,3 +11,4 @@ merged.bin
 .idea/
 .DS_Store
 *.swp
+__pycache__/

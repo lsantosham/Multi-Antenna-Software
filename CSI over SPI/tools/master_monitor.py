@@ -12,16 +12,20 @@ is plugged into the PC. Per transceiver (T1..T4 = CS1..CS4):
   - title:      the transceiver's own once-a-second CSI verdict
 Every few seconds the console shows, per transceiver: CSI/s, rx %, its own
 checks, SPI link health (bad replies, resends, drops), packets captured by
-all transceivers, and the exploratory common-phase spread.
+all transceivers, and the exploratory common-phase spread. With the binary
+stream (master stream format 2) it also shows how much of the USB link is in
+use and whether anything was dropped on the way to the PC.
 
 Examples
-  python master_monitor.py COM9 --log run1.csv
+  python master_monitor.py COM9 --log run2.bin      (.bin = compact raw log)
+  python master_monitor.py COM9 --log run2.csv      (.csv = one text line per row)
   python master_monitor.py /dev/ttyACM0
-  python master_monitor.py --replay run1.csv
-  python master_monitor.py --replay run1.csv --no-plot
-  python master_monitor.py --replay run1.csv --snapshot csi.png
+  python master_monitor.py --replay run2.bin
+  python master_monitor.py --replay run2.bin --log run2.csv   (convert)
+  python master_monitor.py --replay ../run1.csv --no-plot
+  python master_monitor.py --replay run2.bin --snapshot csi.png
 
-Needs: pip install pyserial numpy matplotlib
+Needs: pip install pyserial numpy matplotlib, and csi_stream.py in this folder.
 """
 import argparse
 import collections
@@ -33,14 +37,13 @@ import time
 
 import numpy as np
 
+import csi_stream
+from csi_stream import LINK_FIELDS, MSTR_FIELDS
+
 HT_USED = [k for k in range(-28, 29) if k != 0]
 HT_SLOTS = [k if k >= 0 else k + 64 for k in HT_USED]
 NAMES = ["T1", "T2", "T3", "T4"]
 VERDICT_COLOUR = {"PASS": "tab:green", "WARN": "tab:orange", "FAIL": "tab:red"}
-
-LINK_FIELDS = ["polls", "replies_ok", "replies_bad", "no_reply", "stale", "out_of_order",
-               "resyncs", "records", "xcvr_polls_bad", "xcvr_resends", "xcvr_buffer_drops",
-               "xcvr_queue_drops", "master_usb_drops", "linked"]
 
 
 # --------------------------------------------------------------------------
@@ -54,22 +57,19 @@ class Capture:
 
 
 def parse_csx(line, t):
-    """CSX,T1,seq,src,rssi,nf,sig,mcs,cwb,stbc,ch,ts,len,fwi,hex"""
-    p = line.strip().split(",")
-    if len(p) != 15 or p[0] != "CSX":
+    """CSX/CSH,T1,seq,src,rssi,nf,sig,mcs,cwb,stbc,ch,ts,len,fwi,hex
+    (CSX = whole CSI buffer, CSH = HT-LTF only)"""
+    r = csi_stream.ht_bytes_from_record(line.strip())
+    if r is None:
         return None
-    try:
-        length = int(p[12])
-        raw = bytes.fromhex(p[14])
-    except ValueError:
-        return None
-    if length < 256 or len(raw) < 256:
-        return None
-    v = np.frombuffer(raw, dtype=np.int8).astype(np.float32)
-    ht = v[128:256]
+    p, ht_raw = r
+    ht = np.frombuffer(ht_raw, dtype=np.int8).astype(np.float32)
     imag, real = ht[0::2], ht[1::2]
     h = real[HT_SLOTS] + 1j * imag[HT_SLOTS]
-    return Capture(p[1], int(p[2]), int(p[4]), h, t)
+    try:
+        return Capture(p[1], int(p[2]), int(p[4]), h, t)
+    except ValueError:
+        return None
 
 
 def parse_stat(line):
@@ -108,6 +108,16 @@ def parse_link(line):
         return None
 
 
+def parse_mstr(line):
+    p = line.strip().split(",")
+    if len(p) != 1 + len(MSTR_FIELDS) or p[0] != "MSTR":
+        return None
+    try:
+        return dict(zip(MSTR_FIELDS, map(int, p[1:])))
+    except ValueError:
+        return None
+
+
 def detrended_phase(h):
     ph = np.unwrap(np.angle(h))
     k = np.array(HT_USED, dtype=np.float32)
@@ -119,72 +129,80 @@ def detrended_phase(h):
 # sources
 
 class SerialSource(threading.Thread):
-    def __init__(self, port, out_q):
+    def __init__(self, port, out_q, logger=None):
         super().__init__(daemon=True)
-        self.port, self.out_q = port, out_q
+        self.port, self.out_q, self.logger = port, out_q, logger
+        self.decoder = csi_stream.StreamDecoder()
         self.done = threading.Event()
+        self.ser = None
 
     def run(self):
         import serial
         try:
-            ser = serial.Serial(self.port, 115200, timeout=0.2)
+            self.ser = ser = serial.Serial(self.port, 115200, timeout=0.05)
         except serial.SerialException as e:
             print(f"cannot open {self.port}: {e}")
             self.done.set()
             return
         time.sleep(0.3)
-        ser.write(b"\r\nstream on\r\n")
-        buf = b""
+        ser.write(csi_stream.STREAM_CMD)
         while True:
             try:
-                chunk = ser.read(16384)
+                chunk = ser.read(max(1, min(ser.in_waiting, 65536)))
             except serial.SerialException as e:
                 print(f"serial error: {e}")
                 self.done.set()
                 return
             if not chunk:
                 continue
-            buf += chunk
-            while b"\n" in buf:
-                raw, buf = buf.split(b"\n", 1)
-                line = raw.decode("ascii", "replace").strip()
-                if line:
-                    self.out_q.put((time.time(), line))
+            t = time.time()
+            if self.logger:
+                self.logger.raw(t, chunk)
+            for line in self.decoder.feed(chunk):
+                self.out_q.put((t, line))
+
+    def stop(self):
+        try:
+            if self.ser:
+                self.ser.write(csi_stream.STREAM_OFF_CMD)
+        except Exception:
+            pass
 
 
 class ReplaySource(threading.Thread):
     def __init__(self, path, out_q, fast):
         super().__init__(daemon=True)
         self.path, self.out_q, self.fast = path, out_q, fast
+        self.decoder = csi_stream.StreamDecoder()   # used for .bin logs
         self.done = threading.Event()
 
     def run(self):
         t0_log = t0_wall = None
-        with open(self.path, encoding="ascii", errors="replace") as f:
-            for row in f:
-                parts = row.rstrip("\n").split(",", 1)
-                if len(parts) != 2:
-                    continue
-                try:
-                    t = float(parts[0])
-                except ValueError:
-                    continue
-                if not self.fast:
-                    if t0_log is None:
-                        t0_log, t0_wall = t, time.time()
-                    delay = (t - t0_log) - (time.time() - t0_wall)
-                    if delay > 0:
-                        time.sleep(delay)
-                self.out_q.put((t, parts[1]))
+        for t, _label, line in csi_stream.read_log(self.path, self.decoder):
+            if not self.fast:
+                if t0_log is None:
+                    t0_log, t0_wall = t, time.time()
+                delay = (t - t0_log) - (time.time() - t0_wall)
+                if delay > 0:
+                    time.sleep(delay)
+            self.out_q.put((t, line))
         self.done.set()
+
+    def stop(self):
+        pass
 
 
 # --------------------------------------------------------------------------
 # state
 
 class State:
-    def __init__(self, keep=400):
+    def __init__(self, decoder, live, keep=400):
+        self.decoder = decoder
+        self.live = live            # PC-side kB/s only means something live
         self.keep = keep
+        self.master = None
+        self.master_t = None
+        self.pc_prev = None
         self.recent = {n: collections.deque(maxlen=20) for n in NAMES}
         self.by_seq = {n: collections.OrderedDict() for n in NAMES}
         self.win = {n: [] for n in NAMES}
@@ -240,6 +258,8 @@ class State:
                 out.append(part)
                 self.win[n] = []
 
+            out.extend(self._usb_report())
+
             names = [n for n in NAMES if self.by_seq[n]]
             if len(names) >= 2:
                 common = set(self.by_seq[names[0]])
@@ -254,6 +274,26 @@ class State:
                     txt = ", ".join(f"{n} {s:.1f} deg" for n, s in spread.items())
                     out.append(f"  Common-phase spread vs {names[0]} (exploratory): {txt}")
             return out
+
+    def _usb_report(self):
+        """How busy the master -> PC link is (binary stream only)."""
+        d = self.decoder
+        now = (d.bytes_in, d.frames_ok, d.frames_bad, time.time())
+        prev, self.pc_prev = self.pc_prev, now
+        m = self.master
+        if m is None:
+            if d.frames_ok == 0 and any(self.recent[n] for n in NAMES):
+                return ["  USB: text stream (master has older firmware) - reflash it for the binary stream"]
+            return []
+        what = "HT-LTF only" if m["layout"] == csi_stream.LAYOUT_HT else "full CSI"
+        line = (f"  USB master -> PC: {m['usb_Bps'] / 1000:6.1f} kB/s, {m['usb_frames_s']} frames/s "
+                f"(format {m['fmt']}, {what}) | master queue peak {m['q_peak']}/{m['q_len']}, "
+                f"USB buffer full {m['usb_fail_total']} since boot")
+        if self.live and prev and now[3] > prev[3]:
+            dt = now[3] - prev[3]
+            line += (f" | PC got {(now[0] - prev[0]) / dt / 1000:.1f} kB/s, "
+                     f"bad frames +{now[2] - prev[2]}")
+        return [line]
 
     def _phase_spread(self, names, seqs):
         if len(seqs) < 20:
@@ -277,8 +317,8 @@ class State:
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("port", nargs="?", help="the master's serial port (USB6)")
-    ap.add_argument("--log", help="save every line to this CSV file")
-    ap.add_argument("--replay", help="play back a CSV saved with --log")
+    ap.add_argument("--log", help="save the stream: FILE.bin = raw bytes (compact), FILE.csv = text lines")
+    ap.add_argument("--replay", help="play back a log saved with --log (.bin or .csv)")
     ap.add_argument("--fast", action="store_true", help="replay as fast as possible")
     ap.add_argument("--no-plot", action="store_true", help="console only")
     ap.add_argument("--snapshot", help="save the plot to this image (after a replay, or on exit)")
@@ -287,12 +327,20 @@ def main():
     if not args.port and not args.replay:
         ap.error("give the master's serial port, or --replay FILE")
 
+    if args.log and args.replay and args.log.lower().endswith(".bin"):
+        ap.error("with --replay, --log can only write .csv (it converts the replay to text lines)")
     q = queue.Queue()
-    src = ReplaySource(args.replay, q, args.fast or args.no_plot) if args.replay else SerialSource(args.port, q)
-    state = State()
-    logf = open(args.log, "w", encoding="ascii") if args.log else None
-    if logf:
-        logf.write("host_time,line\n")
+    logger = csi_stream.Logger(args.log) if args.log else None
+    if args.replay:
+        src = ReplaySource(args.replay, q, args.fast or args.no_plot)
+    else:
+        src = SerialSource(args.port, q, logger)
+    state = State(src.decoder, live=not args.replay)
+
+    def finish():
+        src.stop()          # tells the master to stop streaming
+        if logger:
+            logger.close()
 
     def pump():
         while True:
@@ -300,9 +348,9 @@ def main():
                 t, line = q.get_nowait()
             except queue.Empty:
                 return
-            if logf:
-                logf.write(f"{t:.4f},{line}\n")
-            if line.startswith("CSX,"):
+            if logger:
+                logger.line(t, line)
+            if line.startswith(("CSX,", "CSH,")):
                 c = parse_csx(line, t)
                 if c:
                     state.add(c)
@@ -316,6 +364,11 @@ def main():
                 if lk:
                     with state.lock:
                         state.link[lk[0]] = lk[1]
+            elif line.startswith("MSTR,"):
+                m = parse_mstr(line)
+                if m:
+                    with state.lock:
+                        state.master = m
             elif not line.startswith("#"):
                 print(f"[master] {line}")
 
@@ -342,8 +395,7 @@ def main():
                 time.sleep(0.05)
         except KeyboardInterrupt:
             pass
-        if logf:
-            logf.close()
+        finish()
         return
 
     import matplotlib
@@ -399,6 +451,7 @@ def main():
         fig.tight_layout()
         fig.savefig(args.snapshot, dpi=110)
         print(f"saved {args.snapshot}")
+        finish()
         return
 
     anim = FuncAnimation(fig, draw, interval=250, cache_frame_data=False)
@@ -408,8 +461,7 @@ def main():
     finally:
         if args.snapshot:
             fig.savefig(args.snapshot, dpi=110)
-        if logf:
-            logf.close()
+        finish()
 
 
 if __name__ == "__main__":
