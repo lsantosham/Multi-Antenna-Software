@@ -12,7 +12,12 @@
  * SPI Testing). LEDs DEBUG1=GPIO8, DEBUG2=GPIO9.
  *
  * Its own USB port still works for debugging: one summary line per second,
- * plus `stats`, `link`, `channel <n|auto>`, `info`.
+ * plus `stats`, `link`, `channel <n|auto>`, `scale <auto|0-15>`, `info`.
+ *
+ * CSI scaling (v3): by default the chip scales each packet's CSI by its own
+ * power of two, so |H| can jump 2x between packets. A fixed scale
+ * (manu_scale + shift) can be chosen in menuconfig, with `scale` here, or
+ * from the master (`scale` on its console), which sends it in each poll.
  *
  * LEDs: DEBUG1 fast flicker = CSI arriving, 1 Hz = none.
  *       DEBUG2 off = master polling and checks PASS, on = WARN,
@@ -70,6 +75,7 @@ static volatile int64_t s_last_heard_us;
 static volatile int64_t s_last_csi_us;
 static volatile int64_t s_last_poll_us;
 static volatile csi_verdict_t s_verdict = CSI_FAIL;
+static volatile uint8_t s_scale;        /* CSIL_SCALE_* in effect */
 
 static char s_name[8];
 static uint8_t s_mac[6];
@@ -182,11 +188,60 @@ static void publish_status(const csi_summary_t *s, uint32_t window_id)
     st.amp_cv_x10 = (uint16_t)lroundf(s->amp_cv_pct * 10.0f);
     st.sat_x100 = (uint16_t)lroundf(s->sat_pct * 100.0f);
     st.fmt_pct = (uint8_t)lroundf(s->fmt_pct);
+    st.csi_scale = s_scale;
     st.q_drops = s_csi_q_drops;
     st.uptime_ms = (uint32_t)(esp_timer_get_time() / 1000);
     strncpy(st.reason, s->reason, sizeof(st.reason) - 1);
     csil_slave_set_status(&s_link, &st);   /* link counters are added when the reply is built */
 }
+
+/* ------------------------------------------------------------------------ */
+/* CSI scaling                                                               */
+
+static void scale_str(uint8_t sc, char *out, size_t n)
+{
+    if (sc & CSIL_SCALE_MANUAL) {
+        snprintf(out, n, "fixed shift %u", sc & CSIL_SCALE_SHIFT_MASK);
+    } else {
+        snprintf(out, n, "auto");
+    }
+}
+
+static esp_err_t set_csi_config(uint8_t sc)
+{
+    wifi_csi_config_t csi = {
+        .lltf_en = true,
+        .htltf_en = true,
+        .stbc_htltf2_en = false,
+        .ltf_merge_en = false,      /* keep LLTF and HT-LTF separate: they're compared */
+        .channel_filter_en = false, /* keep sub-carriers independent: nulls must stay null */
+        .manu_scale = (sc & CSIL_SCALE_MANUAL) != 0,
+        .shift = (sc & CSIL_SCALE_MANUAL) ? (sc & CSIL_SCALE_SHIFT_MASK) : 0,
+    };
+    return esp_wifi_set_csi_config(&csi);
+}
+
+/* Change the scaling while capturing. Called from the processing task only. */
+static void apply_scale(uint8_t sc)
+{
+    if (sc != CSIL_SCALE_AUTO && !(sc & CSIL_SCALE_MANUAL)) {
+        return;                                 /* KEEP or unknown value */
+    }
+    esp_wifi_set_csi(false);
+    esp_err_t e = set_csi_config(sc);
+    esp_wifi_set_csi(true);
+    char a[24], b[24];
+    scale_str(s_scale, a, sizeof(a));
+    scale_str(sc, b, sizeof(b));
+    if (e == ESP_OK) {
+        s_scale = sc;
+        printf("[%s] CSI scaling: %s -> %s\n", s_name, a, b);
+    } else {
+        printf("[%s] CSI scaling %s refused: %s\n", s_name, b, esp_err_to_name(e));
+    }
+}
+
+static volatile uint8_t s_console_scale = CSIL_SCALE_KEEP;   /* set by `scale`, applied by process_task */
 
 /* ------------------------------------------------------------------------ */
 /* tasks                                                                     */
@@ -201,8 +256,24 @@ static void process_task(void *arg)
     int64_t next_print = esp_timer_get_time() + 1000000;
     int64_t next_hop = 0;
     uint32_t drops_seen = 0, frames_seen = 0, window_id = 0;
+    uint8_t last_req = CSIL_SCALE_KEEP;
 
     for (;;) {
+        /* Scaling requests: from the master (in its polls; it repeats the
+         * request every poll, so act only when it changes) or the console. */
+        uint8_t req = s_link.req_scale;
+        if (req != last_req) {
+            last_req = req;
+            if (req != CSIL_SCALE_KEEP && req != s_scale) {
+                apply_scale(req);
+            }
+        }
+        uint8_t creq = s_console_scale;
+        if (creq != CSIL_SCALE_KEEP) {
+            s_console_scale = CSIL_SCALE_KEEP;
+            apply_scale(creq);
+        }
+
         if (xQueueReceive(s_csi_q, &r, pdMS_TO_TICKS(20)) == pdTRUE) {
             csi_window_add(&s_win, &r);
             s_last_csi_us = esp_timer_get_time();
@@ -216,8 +287,11 @@ static void process_task(void *arg)
             lr.h.cwb = r.cwb;
             lr.h.stbc = r.stbc;
             lr.h.channel = r.channel;
+            uint8_t sc = s_scale;
             lr.h.flags = (r.first_word_invalid ? CSIL_REC_FWI : 0) |
-                         (r.seq_src == 'p' ? CSIL_REC_SEQ_PAYLOAD : 0);
+                         (r.seq_src == 'p' ? CSIL_REC_SEQ_PAYLOAD : 0) |
+                         ((sc & CSIL_SCALE_MANUAL)
+                          ? (CSIL_REC_MANUAL | CSIL_REC_SHIFT_BITS(sc & CSIL_SCALE_SHIFT_MASK)) : 0);
             lr.h.len = r.len;
             memcpy(lr.csi, r.buf, r.len);
             csil_slave_push(&s_link, &lr);
@@ -246,10 +320,13 @@ static void process_task(void *arg)
             publish_status(&s_last_sum, ++window_id);
 
             bool polled = now - s_last_poll_us < 1000000;
-            printf("[%s ch%d] rx %5.1f%%  RSSI %4.0f  null %5.1f dB  LLTF~HT %5.1f dB  %s%s%s | "
+            char scs[24];
+            scale_str(s_scale, scs, sizeof(scs));
+            printf("[%s ch%d] rx %5.1f%%  RSSI %4.0f  null %5.1f dB  LLTF~HT %5.1f dB  sat %.1f%%  scale %s  %s%s%s | "
                    "master %s, polls ok %" PRIu32 " bad %" PRIu32 ", resends %" PRIu32 ", buffer %" PRIu32 "/%d, drops %" PRIu32 "\n",
                    s_name, s_channel, s_last_sum.rx_pct, s_last_sum.rssi_avg,
-                   s_last_sum.null_db_ht, s_last_sum.agree_db, csi_verdict_str(s_last_sum.verdict),
+                   s_last_sum.null_db_ht, s_last_sum.agree_db, s_last_sum.sat_pct, scs,
+                   csi_verdict_str(s_last_sum.verdict),
                    s_last_sum.reason[0] ? ": " : "", s_last_sum.reason,
                    polled ? "polling" : "NOT polling", s_link.polls_ok, s_link.polls_bad,
                    s_link.resends, s_link.head - s_link.acked, CSIL_RING, s_link.ring_drops);
@@ -374,14 +451,39 @@ static int cmd_channel(int argc, char **argv)
     return 0;
 }
 
+static int cmd_scale(int argc, char **argv)
+{
+    char scs[24];
+    if (argc < 2) {
+        scale_str(s_scale, scs, sizeof(scs));
+        printf("CSI scaling: %s\n", scs);
+        return 0;
+    }
+    if (strcmp(argv[1], "auto") == 0) {
+        s_console_scale = CSIL_SCALE_AUTO;
+        return 0;
+    }
+    char *end;
+    long sh = strtol(argv[1], &end, 10);
+    if (*end || sh < 0 || sh > 15) {
+        printf("usage: scale <auto|0-15>\n");
+        return 1;
+    }
+    s_console_scale = (uint8_t)(CSIL_SCALE_MANUAL | sh);
+    printf("(a later `scale` command on the master overrides this)\n");
+    return 0;
+}
+
 static int cmd_info(int argc, char **argv)
 {
     (void)argc; (void)argv;
+    char scs[24];
+    scale_str(s_scale, scs, sizeof(scs));
     printf("Multi_Ant transceiver, CSI over SPI v%u, node %s, MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
            CSIL_FW_VERSION, s_name, s_mac[0], s_mac[1], s_mac[2], s_mac[3], s_mac[4], s_mac[5]);
-    printf("Test AP channel %d (%s), SPI frame %d bytes, mode %d, buffer %d records\n",
+    printf("Test AP channel %d (%s), SPI frame %d bytes, mode %d, buffer %d records, CSI scaling %s\n",
            s_channel, s_auto_channel ? "auto" : "fixed", CONFIG_CSIL_FRAME_LEN,
-           CONFIG_CSIL_SPI_MODE, CSIL_RING);
+           CONFIG_CSIL_SPI_MODE, CSIL_RING, scs);
     return 0;
 }
 
@@ -397,6 +499,8 @@ static void console_start(void)
         { .command = "stats",   .help = "Last second's CSI checks", .func = cmd_stats },
         { .command = "link",    .help = "SPI link counters", .func = cmd_link },
         { .command = "channel", .help = "Fix the channel or search", .hint = "<1-13|auto>", .func = cmd_channel },
+        { .command = "scale",   .help = "CSI scaling: auto (chip picks per packet) or a fixed shift",
+          .hint = "<auto|0-15>", .func = cmd_scale },
         { .command = "info",    .help = "Settings", .func = cmd_info },
     };
     for (size_t i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++) {
@@ -421,16 +525,9 @@ static void wifi_init(void)
     ESP_ERROR_CHECK(esp_wifi_set_channel(s_channel, WIFI_SECOND_CHAN_NONE));
     ESP_ERROR_CHECK(esp_wifi_set_promiscuous_rx_cb(promisc_cb));
     ESP_ERROR_CHECK(esp_wifi_set_promiscuous(true));
-    wifi_csi_config_t csi = {
-        .lltf_en = true,
-        .htltf_en = true,
-        .stbc_htltf2_en = false,
-        .ltf_merge_en = false,
-        .channel_filter_en = false,
-        .manu_scale = false,
-        .shift = 0,
-    };
-    ESP_ERROR_CHECK(esp_wifi_set_csi_config(&csi));
+    s_scale = CONFIG_XCVR_CSI_SHIFT < 0 ? CSIL_SCALE_AUTO
+                                        : (uint8_t)(CSIL_SCALE_MANUAL | CONFIG_XCVR_CSI_SHIFT);
+    ESP_ERROR_CHECK(set_csi_config(s_scale));
     ESP_ERROR_CHECK(esp_wifi_set_csi_rx_cb(csi_cb, NULL));
     ESP_ERROR_CHECK(esp_wifi_set_csi(true));
 }

@@ -9,6 +9,18 @@ menu "Multi_Ant transceiver (CSI over SPI)"
             names transceivers by chip select (T1..T4 = CS1..CS4) and checks
             this number against it if you set it.
 
+    config XCVR_CSI_SHIFT
+        int "CSI scaling at boot: -1 = automatic, 0-15 = fixed left shift"
+        range -1 15
+        default -1
+        help
+            Automatic (-1, the ESP-IDF default) lets the chip scale each
+            packet's CSI by its own power of two, so |H| can jump by exactly
+            2x between packets. A fixed shift keeps every packet on the same
+            scale, but too large a shift clips strong signals (watch the
+            saturation figure) and too small loses resolution on weak ones.
+            The master can change this at run time (`scale` on its console).
+
     config CSIT_AUTO_CHANNEL
         bool "Search channels 1-13 if the test AP isn't heard"
         default y

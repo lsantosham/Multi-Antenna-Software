@@ -8,7 +8,7 @@ The software is built up in steps, one board feature at a time. Each folder is a
 |---|---|---|
 | [`SPI Testing/`](SPI%20Testing/) | v1, passed on V1.1 hardware | Bring-up test of the main SPI bus (master ↔ 4 transceivers): shorts, chip-select isolation, clock sweep, turnaround and stress tests. |
 | [`CSI Testing/`](CSI%20Testing/) | v1, passed on V1.1 hardware | Checks each transceiver receives CSI correctly from an external ESP32-S3 test access point, plus a PC script to view all four live. |
-| [`CSI over SPI/`](CSI%20over%20SPI/) | v2: master sends a binary USB stream (v1 ran on V1.1 hardware; v2 tested on a PC only) | Combines the two: transceivers capture CSI, the master collects it over the SPI bus (with resends), and the PC monitors all four from the master's USB port only. v2 sends compact binary frames (HT-LTF only, ~63 kB/s instead of ~230 kB/s of hex), so the USB link no longer drops CSI. Includes `csi_timeline.py`, a scrolling time view (waterfall) of every transceiver's CSI, live or from a saved log. |
+| [`CSI over SPI/`](CSI%20over%20SPI/) | v3: fixed CSI scaling option (v1 and v2 ran on V1.1 hardware; v3 tested on a PC only) | Combines the two: transceivers capture CSI, the master collects it over the SPI bus (with resends), and the PC monitors all four from the master's USB port only. v2 sends compact binary frames (HT-LTF only), so the USB link no longer drops CSI. v3 lets the master set a fixed CSI scale on the transceivers, and the PC tools undo the chip's 2x auto-scale jumps. Includes `csi_timeline.py`, a scrolling time view (waterfall) of every transceiver's CSI, live or from a saved log. |
 
 Target hardware: Multi_Ant V1.1. Toolchain: ESP-IDF v5.3+.
 

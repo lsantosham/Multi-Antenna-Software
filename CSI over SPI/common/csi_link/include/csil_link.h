@@ -40,6 +40,7 @@ typedef struct {
     csil_status_t status;       /* latest checks, set by csil_slave_set_status */
     volatile uint32_t ring_drops;
     uint32_t polls_ok, polls_bad, resends;
+    volatile uint8_t req_scale; /* CSIL_SCALE_* last requested by the master (KEEP = none) */
 } csil_slave_t;
 
 void   csil_slave_init(csil_slave_t *s, uint32_t boot_id);
@@ -69,12 +70,14 @@ typedef struct {
     uint32_t records;           /* delivered */
     bool     have_status;
     csil_status_t status;
+    uint8_t  csi_scale_req;     /* CSIL_SCALE_* to request in every poll; KEEP = none */
 } csil_peer_t;
 
 typedef void (*csil_rec_cb_t)(void *ctx, const csil_rec_hdr_t *h, const uint8_t *csi);
 
 void csil_peer_init(csil_peer_t *p);
-/* Fill the 16-byte poll header at the start of `tx`. */
+/* Fill the 16-byte poll header at the start of `tx`, followed by a
+ * csil_settings_t if p->csi_scale_req isn't KEEP (tx needs 28 bytes). */
 void csil_master_build_poll(csil_peer_t *p, uint8_t *tx);
 /* Check a reply; deliver each new record (in order, once) through cb.
  * Returns records delivered, or -1 if the reply was unusable. */

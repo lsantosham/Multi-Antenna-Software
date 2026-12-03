@@ -15,8 +15,11 @@
  * default a record carries only the HT-LTF (128 bytes): about 160 bytes on the
  * wire instead of ~580 for the old hex text line.
  * `stream text` gives the old CSX/STAT/LINK text lines (format 1) instead.
- * Commands: stream on|text|off, csi ht|full, clock <MHz>, poll <Hz>, status,
- * info, help.
+ * Commands: stream on|text|off, csi ht|full, scale [T1-T4] auto|0-15|keep,
+ * clock <MHz>, poll <Hz>, status, info, help.
+ *
+ * `scale` (v3) sets the transceivers' CSI scaling: it rides along in every
+ * poll as a small settings block, and each transceiver reports what it uses.
  *
  * LEDs: DEBUG1 fast flicker = CSI records arriving, 1 Hz = none.
  *       DEBUG2 solid = all 4 linked and PASS, slow blink = WARN or fewer
@@ -81,6 +84,30 @@ static volatile uint32_t s_host_drops[NUM_XCVR];
 static csil_peer_t s_peer[NUM_XCVR];
 static volatile uint32_t s_fail_run[NUM_XCVR];
 static uint32_t s_last_window[NUM_XCVR];
+
+/* CSI scaling to request from each transceiver (CSIL_SCALE_*; KEEP = none) */
+#if CONFIG_CSIL_CSI_SCALE_REQ == -2
+#define SCALE_REQ_BOOT CSIL_SCALE_KEEP
+#elif CONFIG_CSIL_CSI_SCALE_REQ == -1
+#define SCALE_REQ_BOOT CSIL_SCALE_AUTO
+#else
+#define SCALE_REQ_BOOT (CSIL_SCALE_MANUAL | CONFIG_CSIL_CSI_SCALE_REQ)
+#endif
+static volatile uint8_t s_scale_req[NUM_XCVR] = { SCALE_REQ_BOOT, SCALE_REQ_BOOT, SCALE_REQ_BOOT, SCALE_REQ_BOOT };
+
+/* "auto", "s4" (fixed shift 4), "?" (unknown / older transceiver) - the same
+ * tokens csi_stream.py uses for the binary stream. */
+static const char *scale_token(uint8_t sc, char *buf, size_t n)
+{
+    if (sc & CSIL_SCALE_MANUAL) {
+        snprintf(buf, n, "s%u", sc & CSIL_SCALE_SHIFT_MASK);
+    } else if (sc == CSIL_SCALE_AUTO) {
+        snprintf(buf, n, "auto");
+    } else {
+        snprintf(buf, n, "?");
+    }
+    return buf;
+}
 
 typedef enum { STREAM_OFF, STREAM_BIN, STREAM_TEXT } stream_mode_t;
 static volatile uint8_t s_stream = STREAM_OFF;
@@ -164,6 +191,7 @@ static void poll_task(void *arg)
                 continue;       /* not answering: try it now and then only */
             }
             memset(tx, 0, CONFIG_CSIL_FRAME_LEN);
+            s_peer[x].csi_scale_req = s_scale_req[x];
             csil_master_build_poll(&s_peer[x], tx);
             spi_transaction_t t = {
                 .length = CONFIG_CSIL_FRAME_LEN * 8,
@@ -210,12 +238,14 @@ static void print_human(const uint32_t rec_per_s[NUM_XCVR])
         }
         const csil_status_t *s = &p->status;
         float rx = s->expected ? 100.0f * s->received / s->expected : 0;
-        printf("  T%d  %3" PRIu32 " rec/s | CSI %s rx %5.1f%% RSSI %5.1f null %5.1f LLTF~HT %5.1f%s%s | "
+        char sc[8];
+        printf("  T%d  %3" PRIu32 " rec/s | CSI %s rx %5.1f%% RSSI %5.1f null %5.1f LLTF~HT %5.1f sat %.1f%% scale %s%s%s | "
                "SPI bad %" PRIu32 " noreply %" PRIu32 " resends %" PRIu32 " drops %" PRIu32 "+%" PRIu32 "\n",
                x + 1, rec_per_s[x], VERDICT[s->verdict > 2 ? 2 : s->verdict], rx,
                s->rssi_x10 / 10.0f,
                s->null_db_x10 == INT16_MIN ? 0.0f : s->null_db_x10 / 10.0f,
                s->agree_db_x10 == INT16_MIN ? 0.0f : s->agree_db_x10 / 10.0f,
+               s->sat_x100 / 100.0f, scale_token(s->csi_scale, sc, sizeof(sc)),
                s->reason[0] ? " " : "", s->reason,
                p->replies_bad, p->no_reply, s->resends, s->ring_drops, s_host_drops[x]);
         if (s->node_id && s->node_id != x + 1) {
@@ -245,22 +275,28 @@ static void print_stream_stat(int x, const csil_status_t *s)
     for (char *c = reason; *c; c++) {
         if (*c == ',') *c = ';';
     }
+    char sc[8];
     printf("STAT,T%d,%" PRIu32 ",%s,%" PRIu32 ",%" PRIu32 ",%d,%d,%d,%d,%u,%u,%u,%u,%u,%u,"
-           "%02x:%02x:%02x:%02x:%02x:%02x,%s\n",
+           "%02x:%02x:%02x:%02x:%02x:%02x,scale=%s,%s\n",
            x + 1, s->window_id, VERDICT[s->verdict > 2 ? 2 : s->verdict], s->received, s->expected,
            s->rssi_x10, s->nf_x10, s->null_db_x10, s->agree_db_x10, s->amp_cv_x10, s->sat_x100,
            s->fmt_pct, s->channel, s->ap_rate_hz, s->node_id,
-           s->mac[0], s->mac[1], s->mac[2], s->mac[3], s->mac[4], s->mac[5], reason);
+           s->mac[0], s->mac[1], s->mac[2], s->mac[3], s->mac[4], s->mac[5],
+           scale_token(s->csi_scale, sc, sizeof(sc)), reason);
 }
 
 static void print_stream_rec(int x, const csil_rec_hdr_t *h, const uint8_t *csi)
 {
     static char line[96 + 2 * CSIL_MAX_CSI];
     static const char HEX[] = "0123456789abcdef";
-    int n = snprintf(line, sizeof(line), "CSX,T%d,%" PRIu32 ",%c,%d,%d,%u,%u,%u,%u,%u,%" PRIu32 ",%u,%u,",
+    char sc[8];
+    int n = snprintf(line, sizeof(line), "CSX,T%d,%" PRIu32 ",%c,%d,%d,%u,%u,%u,%u,%u,%" PRIu32 ",%u,%u,%s,",
                      x + 1, h->ap_seq, (h->flags & CSIL_REC_SEQ_PAYLOAD) ? 'p' : 's',
                      h->rssi, h->noise_floor, h->sig_mode, h->mcs, h->cwb, h->stbc,
-                     h->channel, h->timestamp, h->len, (h->flags & CSIL_REC_FWI) ? 1 : 0);
+                     h->channel, h->timestamp, h->len, (h->flags & CSIL_REC_FWI) ? 1 : 0,
+                     scale_token((h->flags & CSIL_REC_MANUAL)
+                                 ? (uint8_t)(CSIL_SCALE_MANUAL | CSIL_REC_SHIFT(h->flags)) : CSIL_SCALE_AUTO,
+                                 sc, sizeof(sc)));
     for (int i = 0; i < h->len; i++) {
         line[n++] = HEX[csi[i] >> 4];
         line[n++] = HEX[csi[i] & 15];
@@ -437,6 +473,65 @@ static int cmd_csi(int argc, char **argv)
     return 0;
 }
 
+static bool parse_scale(const char *a, uint8_t *out)
+{
+    if (strcmp(a, "auto") == 0) {
+        *out = CSIL_SCALE_AUTO;
+        return true;
+    }
+    if (strcmp(a, "keep") == 0) {
+        *out = CSIL_SCALE_KEEP;
+        return true;
+    }
+    char *end;
+    long sh = strtol(a, &end, 10);
+    if (*a && !*end && sh >= 0 && sh <= 15) {
+        *out = (uint8_t)(CSIL_SCALE_MANUAL | sh);
+        return true;
+    }
+    return false;
+}
+
+static int cmd_scale(int argc, char **argv)
+{
+    int first = 0, last = NUM_XCVR - 1;
+    const char *val = NULL;
+    if (argc == 2) {
+        val = argv[1];
+    } else if (argc == 3 && (argv[1][0] == 'T' || argv[1][0] == 't') &&
+               argv[1][1] >= '1' && argv[1][1] <= '0' + NUM_XCVR && !argv[1][2]) {
+        first = last = argv[1][1] - '1';
+        val = argv[2];
+    } else if (argc != 1) {
+        val = "";
+    }
+    uint8_t sc = CSIL_SCALE_KEEP;
+    if (val && !parse_scale(val, &sc)) {
+        printf("usage: scale [T1-T4] auto|0-15|keep\n"
+               "  auto = the chip picks a power-of-two scale per packet (|H| can jump 2x)\n"
+               "  0-15 = fixed left shift: higher = bigger numbers, but strong signals clip\n"
+               "  keep = stop requesting; transceivers keep their current setting\n");
+        return 1;
+    }
+    if (val) {
+        for (int x = first; x <= last; x++) {
+            s_scale_req[x] = sc;
+        }
+    }
+    for (int x = 0; x < NUM_XCVR; x++) {
+        char a[8], b[8];
+        const csil_status_t *s = &s_peer[x].status;
+        printf("  T%d  using %-4s  requested %-4s  saturated %.1f%%\n", x + 1,
+               linked(x) ? scale_token(s->csi_scale, a, sizeof(a)) : "-",
+               s_scale_req[x] == CSIL_SCALE_KEEP ? "-" : scale_token(s_scale_req[x], b, sizeof(b)),
+               s->sat_x100 / 100.0f);
+    }
+    if (val) {
+        printf("  (transceivers switch within a poll or two; their status catches up within a second)\n");
+    }
+    return 0;
+}
+
 static int cmd_clock(int argc, char **argv)
 {
     double mhz = argc > 1 ? strtod(argv[1], NULL) : 0;
@@ -544,6 +639,8 @@ static void console_start(void)
     const esp_console_cmd_t cmds[] = {
         { .command = "stream", .help = "Stream for the PC scripts: on = binary (format 2), text = old hex lines",
           .hint = "[on|text|off]", .func = cmd_stream },
+        { .command = "scale",  .help = "Transceivers' CSI scaling: auto, or a fixed shift (stops 2x jumps)",
+          .hint = "[T1-T4] auto|0-15|keep", .func = cmd_scale },
         { .command = "csi",    .help = "What binary records carry: ht = HT-LTF only (default), full = whole buffer",
           .hint = "ht|full", .func = cmd_csi },
         { .command = "clock",  .help = "SPI clock in MHz", .hint = "<MHz>", .func = cmd_clock },

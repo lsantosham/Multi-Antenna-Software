@@ -109,6 +109,17 @@ void csil_slave_on_poll(csil_slave_t *s, const uint8_t *rx, size_t rx_len)
                 s->resends++;
             }
         }
+        /* v3: optional settings block right after the poll */
+        csil_settings_t st;
+        if (rx_len >= sizeof(p) + sizeof(st)) {
+            memcpy(&st, rx + sizeof(p), sizeof(st));
+            uint32_t scrc = st.crc;
+            st.crc = 0;
+            if (st.magic == CSIL_MAGIC_SETTINGS && st.version == 1 &&
+                csil_crc32(&st, sizeof(st)) == scrc) {
+                s->req_scale = st.csi_scale;
+            }
+        }
     }
     s->prev_end = s->cur_end;
     s->next_send = next;
@@ -184,6 +195,14 @@ void csil_master_build_poll(csil_peer_t *p, uint8_t *tx)
     };
     q.crc = csil_crc32(&q, sizeof(q));
     memcpy(tx, &q, sizeof(q));
+    csil_settings_t st = { 0 };
+    if (p->csi_scale_req != CSIL_SCALE_KEEP) {
+        st.magic = CSIL_MAGIC_SETTINGS;
+        st.version = 1;
+        st.csi_scale = p->csi_scale_req;
+        st.crc = csil_crc32(&st, sizeof(st));
+    }
+    memcpy(tx + sizeof(q), &st, sizeof(st));  /* zeros when there's no request */
     p->polls++;
 }
 

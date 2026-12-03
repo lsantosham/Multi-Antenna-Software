@@ -14,7 +14,9 @@ Every few seconds the console shows, per transceiver: CSI/s, rx %, its own
 checks, SPI link health (bad replies, resends, drops), packets captured by
 all transceivers, and the exploratory common-phase spread. With the binary
 stream (master stream format 2) it also shows how much of the USB link is in
-use and whether anything was dropped on the way to the PC.
+use and whether anything was dropped on the way to the PC, and each
+transceiver's CSI scaling. Amplitudes have the chip's 2x auto-scale steps
+undone (csi_stream.Descaler) unless you pass --no-descale.
 
 Examples
   python master_monitor.py COM9 --log run2.bin      (.bin = compact raw log)
@@ -50,14 +52,14 @@ VERDICT_COLOUR = {"PASS": "tab:green", "WARN": "tab:orange", "FAIL": "tab:red"}
 # parsing
 
 class Capture:
-    __slots__ = ("name", "seq", "rssi", "h", "t")
+    __slots__ = ("name", "seq", "rssi", "h", "t", "scale")
 
-    def __init__(self, name, seq, rssi, h, t):
-        self.name, self.seq, self.rssi, self.h, self.t = name, seq, rssi, h, t
+    def __init__(self, name, seq, rssi, h, t, scale="auto"):
+        self.name, self.seq, self.rssi, self.h, self.t, self.scale = name, seq, rssi, h, t, scale
 
 
 def parse_csx(line, t):
-    """CSX/CSH,T1,seq,src,rssi,nf,sig,mcs,cwb,stbc,ch,ts,len,fwi,hex
+    """CSX/CSH,T1,seq,src,rssi,nf,sig,mcs,cwb,stbc,ch,ts,len,fwi,[scale,]hex
     (CSX = whole CSI buffer, CSH = HT-LTF only)"""
     r = csi_stream.ht_bytes_from_record(line.strip())
     if r is None:
@@ -67,17 +69,20 @@ def parse_csx(line, t):
     imag, real = ht[0::2], ht[1::2]
     h = real[HT_SLOTS] + 1j * imag[HT_SLOTS]
     try:
-        return Capture(p[1], int(p[2]), int(p[4]), h, t)
+        return Capture(p[1], int(p[2]), int(p[4]), h, t, csi_stream.record_scale(p))
     except ValueError:
         return None
 
 
 def parse_stat(line):
     """STAT,T1,window,verdict,received,expected,rssi10,nf10,null10,agree10,cv10,sat100,
-       fmt,channel,ap_rate,node,mac,reason"""
+       fmt,channel,ap_rate,node,mac,[scale=..,]reason"""
     p = line.strip().split(",", 17)
     if len(p) < 17 or p[0] != "STAT":
         return None
+    scale, reason = "?", (p[17] if len(p) > 17 else "")
+    if reason.startswith("scale="):
+        scale, _, reason = reason[6:].partition(",")
 
     def db(v):
         v = int(v)
@@ -92,7 +97,7 @@ def parse_stat(line):
             "null_db": db(p[8]), "agree_db": db(p[9]),
             "amp_cv": int(p[10]) / 10, "sat": int(p[11]) / 100, "fmt": int(p[12]),
             "channel": int(p[13]), "ap_rate": int(p[14]), "node": int(p[15]),
-            "mac": p[16], "reason": p[17] if len(p) > 17 else "",
+            "mac": p[16], "reason": reason, "scale": scale,
         }
     except ValueError:
         return None
@@ -196,8 +201,11 @@ class ReplaySource(threading.Thread):
 # state
 
 class State:
-    def __init__(self, decoder, live, keep=400):
+    def __init__(self, decoder, live, descale=True, keep=400):
         self.decoder = decoder
+        # undo the chip's per-packet 2x scale steps (see csi_stream.Descaler)
+        self.descale = {n: csi_stream.Descaler() for n in NAMES} if descale else None
+        self.steps_prev = {n: 0 for n in NAMES}
         self.live = live            # PC-side kB/s only means something live
         self.keep = keep
         self.master = None
@@ -215,6 +223,8 @@ class State:
         with self.lock:
             if c.name not in self.recent:
                 return
+            if self.descale is not None:
+                c.h = c.h * self.descale[c.name].factor(float(np.mean(np.abs(c.h))), c.scale)
             self.recent[c.name].append(c)
             d = self.by_seq[c.name]
             d[c.seq] = c
@@ -246,7 +256,14 @@ class State:
                     nd = "n/a" if st["null_db"] is None else f"{st['null_db']:.1f}"
                     ag = "n/a" if st["agree_db"] is None else f"{st['agree_db']:.1f}"
                     part += (f" | own check {st['verdict']} (rx {st['rx_pct']:.1f}%, RSSI {st['rssi']:.0f}, "
-                             f"null {nd} dB, LLTF~HT {ag} dB){' ' + st['reason'] if st['reason'] else ''}")
+                             f"null {nd} dB, LLTF~HT {ag} dB, sat {st['sat']:.1f}%)"
+                             f"{' ' + st['reason'] if st['reason'] else ''}")
+                    scale = st["scale"] if st["scale"] != "?" else "auto (older transceiver firmware)"
+                    part += f" | scale {scale}"
+                if self.descale is not None:
+                    steps = self.descale[n].steps
+                    part += f", 2x steps undone +{steps - self.steps_prev[n]}"
+                    self.steps_prev[n] = steps
                     if st["node"] and st["node"] != int(n[1]):
                         part += f"  !! built as #{st['node']} - CS lines swapped?"
                 if lk:
@@ -321,6 +338,8 @@ def main():
     ap.add_argument("--replay", help="play back a log saved with --log (.bin or .csv)")
     ap.add_argument("--fast", action="store_true", help="replay as fast as possible")
     ap.add_argument("--no-plot", action="store_true", help="console only")
+    ap.add_argument("--no-descale", action="store_true",
+                    help="show |H| exactly as received, without undoing the chip's 2x auto-scale steps")
     ap.add_argument("--snapshot", help="save the plot to this image (after a replay, or on exit)")
     ap.add_argument("--report-every", type=float, default=2.0, help="seconds between console reports")
     args = ap.parse_args()
@@ -335,7 +354,7 @@ def main():
         src = ReplaySource(args.replay, q, args.fast or args.no_plot)
     else:
         src = SerialSource(args.port, q, logger)
-    state = State(src.decoder, live=not args.replay)
+    state = State(src.decoder, live=not args.replay, descale=not args.no_descale)
 
     def finish():
         src.stop()          # tells the master to stop streaming

@@ -11,9 +11,11 @@ between frames; it never contains 0x00, so the two are easy to tell apart.
 
 StreamDecoder turns whatever arrives (binary frames, text, or a mix) into
 text lines, so the tools only ever deal with lines:
-    CSH,T1,seq,src,rssi,nf,sig,mcs,cwb,stbc,ch,ts,len,fwi,<hex>   HT-LTF only (128 bytes)
-    CSX,T1,...same...,<hex>                                         whole CSI buffer
-    STAT,T1,...   LINK,T1,...                                       as before
+    CSH,T1,seq,src,rssi,nf,sig,mcs,cwb,stbc,ch,ts,len,fwi,scale,<hex>   HT-LTF only (128 bytes)
+    CSX,T1,...same...,<hex>                                               whole CSI buffer
+    STAT,T1,...,mac,scale=<scale>,reason   LINK,T1,...
+  scale = "auto" (the chip picks a power of two per packet) or "s4" (fixed
+  left shift of 4). Lines from older firmware have no scale field: that's auto.
     MSTR,fmt,layout,uptime_ms,spi_hz,poll_hz,usb_Bps,usb_frames_s,usb_fail_total,q_peak,q_len
 Older master firmware (text CSX lines) and directly connected transceivers
 (text CSI lines) pass straight through, so the tools work with either.
@@ -23,6 +25,8 @@ Logs:
            the size of .csv) and lossless; replay decodes it the same way.
     *.csv  host_time,line - one decoded line per row, like the old logs.
 """
+import collections
+import math
 import re
 import struct
 import zlib
@@ -44,7 +48,8 @@ MASTER = struct.Struct("<BBBBIIIIIIHH")                     # sf_master_t, 32 by
 assert (REC_HDR.size, STATUS.size, LINK.size, MASTER.size) == (18, 80, 53, 32)
 
 LAYOUT_FULL, LAYOUT_HT = 0, 1
-REC_FWI, REC_SEQ_PAYLOAD = 0x01, 0x02
+REC_FWI, REC_SEQ_PAYLOAD, REC_MANUAL = 0x01, 0x02, 0x04
+SCALE_AUTO, SCALE_MANUAL = 0x40, 0x80          # status byte (csil_status_t.csi_scale)
 
 BIN_LOG_MAGIC = b"MULTIANT-RAW1\n"
 _BIN_ENTRY = struct.Struct("<dI")                           # host time, byte count
@@ -68,11 +73,18 @@ def cobs_decode(data):
     return bytes(out)
 
 
+def status_scale_token(b):
+    if b & SCALE_MANUAL:
+        return f"s{b & 0x0F}"
+    return "auto" if b == SCALE_AUTO else "?"
+
+
 def _rec_line(prefix, name, h, csi):
     seq, ts, rssi, nf, sig, mcs, cwb, stbc, ch, flags, length = h
     src = "p" if flags & REC_SEQ_PAYLOAD else "s"
+    scale = f"s{(flags >> 4) & 0x0F}" if flags & REC_MANUAL else "auto"
     return (f"{prefix},{name},{seq},{src},{rssi},{nf},{sig},{mcs},{cwb},{stbc},{ch},{ts},{length},"
-            f"{1 if flags & REC_FWI else 0},{csi.hex()}")
+            f"{1 if flags & REC_FWI else 0},{scale},{csi.hex()}")
 
 
 def frame_to_line(raw):
@@ -97,10 +109,11 @@ def frame_to_line(raw):
         if len(p) != STATUS.size:
             return None
         (mac, node, _fw, ch, verdict, ap_rate, window, expected, received, rssi, nf, null, agree,
-         cv, sat, fmt, _res, *_counters, reason) = STATUS.unpack(p)
+         cv, sat, fmt, scale, *_counters, reason) = STATUS.unpack(p)
         reason = reason.split(b"\0", 1)[0].decode("ascii", "replace").replace(",", ";")
         return (f"STAT,{name},{window},{VERDICT[min(verdict, 2)]},{received},{expected},{rssi},{nf},"
-                f"{null},{agree},{cv},{sat},{fmt},{ch},{ap_rate},{node},{mac.hex(':')},{reason}")
+                f"{null},{agree},{cv},{sat},{fmt},{ch},{ap_rate},{node},{mac.hex(':')},"
+                f"scale={status_scale_token(scale)},{reason}")
     if kind == ord("L"):
         if len(p) != LINK.size:
             return None
@@ -243,17 +256,76 @@ def read_log(path, decoder=None):
 
 def ht_bytes_from_record(line):
     """For CSX/CSH lines: (fields, 128 int8 HT-LTF bytes as raw bytes) or None.
-    CSX needs a 256-byte HT20 buffer; CSH already is the HT-LTF."""
+    CSX needs a 256-byte HT20 buffer; CSH already is the HT-LTF.
+    Accepts v1 lines (15 fields) and v2 lines with the scale field (16)."""
     p = line.split(",")
-    if len(p) != 15 or p[0] not in ("CSX", "CSH"):
+    if len(p) not in (15, 16) or p[0] not in ("CSX", "CSH"):
         return None
+    hexs = p[-1]
     try:
         if int(p[12]) < 256:
             return None
         if p[0] == "CSH":
-            raw = bytes.fromhex(p[14])
+            raw = bytes.fromhex(hexs)
             return (p, raw) if len(raw) == 128 else None
-        raw = bytes.fromhex(p[14][:512])
+        raw = bytes.fromhex(hexs[:512])
         return (p, raw[128:256]) if len(raw) == 256 else None
     except ValueError:
         return None
+
+
+def record_scale(fields):
+    """Scale token of a parsed CSX/CSH line: 'auto' or 's<shift>'."""
+    return fields[14] if len(fields) == 16 else "auto"
+
+
+# --------------------------------------------------------------------------
+# undoing the chip's automatic CSI scaling
+
+class Descaler:
+    """Undo the ESP32-S3's automatic CSI scaling for one transceiver.
+
+    With wifi_csi_config_t.manu_scale = false (the default, scale "auto"),
+    the chip multiplies each packet's CSI by its own power of two so the
+    numbers fill the 8-bit range. Near a boundary it flips between two
+    scales, and |H| jumps by exactly 2x (or 4x) from one packet to the next.
+
+    For each auto-scaled packet this compares the packet's mean |H| with the
+    median of the last 31 (already corrected) packets, and divides out the
+    nearest power of two (2x, 4x, 1/2...) of that ratio. Changes smaller than
+    about 1.4x (3 dB) relative to that median pass through untouched.
+
+    Limits - the chip never reports its scale, so this is a best guess:
+      - The level is relative to the start of the recording.
+      - A real change of more than ~1.4x against the recent median (a deep,
+        fast fade) can be mistaken for a scale step, and the level stays 2x
+        off from there on. In simulations with 20-30 dB fades lasting 30-100
+        ms and 30% of packets missed, about 1-3% of packets ended up 2x off;
+        on run2.bin the result is clean.
+    A fixed scale on the transceivers (`scale <shift>` on the master) avoids
+    the guessing entirely.
+
+    Packets captured with a fixed shift ("s<n>") are divided by 2**n so
+    that changing the shift mid-run doesn't change the level; no guessing.
+    """
+
+    def __init__(self, history=31):
+        self.hist = collections.deque(maxlen=history)
+        self.steps = 0          # packets corrected so far
+
+    def factor(self, mean_amp, scale="auto"):
+        """Multiply this packet's CSI by the returned factor."""
+        if scale.startswith("s") and scale[1:].isdigit():
+            self.hist.clear()
+            return 2.0 ** -int(scale[1:])
+        if not (mean_amp > 0 and math.isfinite(mean_amp)):
+            return 1.0
+        f = 1.0
+        if self.hist:
+            ref = sorted(self.hist)[len(self.hist) // 2]
+            k = round(math.log2(mean_amp / ref))
+            if k != 0:
+                f = 2.0 ** -k
+                self.steps += 1
+        self.hist.append(mean_amp * f)
+        return f

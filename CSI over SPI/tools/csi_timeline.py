@@ -31,7 +31,14 @@ Examples
       python csi_timeline.py --replay "../run1.csv" --whole --start 60 --end 120 --snapshot part.png
 
 Options worth knowing: --window (seconds shown while scrolling), --scale
-(raw | norm | db), --subcarrier (which one the bottom panel tracks).
+(raw | norm | db), --subcarrier (which one the bottom panel tracks),
+--no-descale (show |H| exactly as received: see "CSI scaling" below).
+
+CSI scaling: with automatic scaling (the ESP-IDF default) the transceiver's
+chip multiplies each packet's CSI by its own power of two, so |H| jumps 2x
+between packets and the waterfalls get stripes. By default this tool undoes
+those steps (csi_stream.Descaler, a best guess). Setting a fixed scale on
+the transceivers (`scale <shift>` on the master) removes the guessing.
 
 Needs: pip install pyserial numpy matplotlib, and csi_stream.py in this folder.
 """
@@ -69,14 +76,16 @@ def _amp_from_ht(ht_bytes):
 
 
 def parse_line(line, label=None):
-    """Return (name, seq, rssi, amp57) for a CSI capture line, else None."""
+    """Return (name, seq, rssi, amp57, scale) for a CSI capture line, else None.
+    scale is "auto" or "s<shift>" (see csi_stream.Descaler)."""
     if line.startswith(("CSH,", "CSX,")):          # master stream: hex
         r = csi_stream.ht_bytes_from_record(line)
         if r is None:
             return None
         p, ht_raw = r
         try:
-            return p[1], int(p[2]), int(p[4]), _amp_from_ht(np.frombuffer(ht_raw, dtype=np.int8))
+            return (p[1], int(p[2]), int(p[4]), _amp_from_ht(np.frombuffer(ht_raw, dtype=np.int8)),
+                    csi_stream.record_scale(p))
         except ValueError:
             return None
     if line.startswith("CSI,"):                    # transceiver raw: decimal
@@ -89,7 +98,7 @@ def parse_line(line, label=None):
             vals = np.array(p[14].split()[:256], dtype=np.int16)
             if vals.size < 256:
                 return None
-            return (label or p[1]), int(p[2]), int(p[4]), _amp_from_ht(vals[128:256])
+            return (label or p[1]), int(p[2]), int(p[4]), _amp_from_ht(vals[128:256]), "auto"
         except ValueError:
             return None
     return None
@@ -118,15 +127,21 @@ def read_log_rows(path):
 # data store
 
 class Store:
-    def __init__(self, rate, keep_s):
+    def __init__(self, rate, keep_s, descale=True):
         self.rate = rate
+        self.descalers = {} if descale else None   # name -> csi_stream.Descaler
         self.keep = int(keep_s * rate) + 50
         self.data = collections.OrderedDict()   # name -> OrderedDict(seq -> (rssi, amp))
         self.newest = None
         self.first = None           # time 0 = first packet seen
         self.lock = threading.Lock()
 
-    def add(self, name, seq, rssi, amp):
+    def add(self, name, seq, rssi, amp, scale="auto"):
+        """Records must arrive in order per transceiver (they do: the master
+        delivers each one once, in order) for the 2x-step correction."""
+        if self.descalers is not None:
+            d = self.descalers.setdefault(name, csi_stream.Descaler())
+            amp = amp * d.factor(float(np.nanmean(amp)), scale)
         with self.lock:
             d = self.data.setdefault(name, collections.OrderedDict())
             d[seq] = (rssi, amp)
@@ -273,7 +288,9 @@ def build_figure(names, args, plt):
                             gridspec_kw={"height_ratios": heights})
     label = {"raw": "|H|", "norm": "|H| / packet mean", "db": "|H| (dB)"}[args.scale]
     avg = f"; line panels: {args.smooth}-packet moving average" if args.smooth > 1 else ""
-    fig.suptitle(f"CSI over time - HT-LTF {label} per sub-carrier (blank column = packet not received{avg})")
+    ds = "chip's 2x auto-scale steps undone" if not args.no_descale else "as received (2x auto-scale steps NOT undone)"
+    fig.suptitle(f"CSI over time - HT-LTF {label} per sub-carrier, {ds}\n"
+                 f"(blank column = packet not received{avg})")
     images = {}
     for i, name in enumerate(names):
         ax = axs[i]
@@ -356,6 +373,8 @@ def main():
     ap.add_argument("--scale", choices=["raw", "norm", "db"], default="raw",
                     help="raw |H|; norm = each packet divided by its mean (removes gain changes); db")
     ap.add_argument("--subcarrier", type=int, default=10, help="sub-carrier tracked in the bottom panel")
+    ap.add_argument("--no-descale", action="store_true",
+                    help="show |H| exactly as received, without undoing the chip's 2x auto-scale steps")
     ap.add_argument("--smooth", type=int, default=10,
                     help="moving average (packets) for the two line panels; 1 = off (default 10)")
     ap.add_argument("--snapshot", help="save the figure to this image")
@@ -378,7 +397,7 @@ def main():
         if not args.replay:
             ap.error("--whole needs --replay FILE")
         rate = args.rate
-        store = Store(rate or 100, keep_s=10 ** 7)
+        store = Store(rate or 100, keep_s=10 ** 7, descale=not args.no_descale)
         t_first = None
         n = 0
         print("reading log...", flush=True)
@@ -436,7 +455,7 @@ def main():
     for s in sources:
         s.start()
 
-    store = Store(args.rate or 100, keep_s=args.window * 2)
+    store = Store(args.rate or 100, keep_s=args.window * 2, descale=not args.no_descale)
     rate_locked = [args.rate is not None]
 
     def pump(limit=20000):

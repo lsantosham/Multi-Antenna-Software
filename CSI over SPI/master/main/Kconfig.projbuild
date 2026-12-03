@@ -17,4 +17,18 @@ menu "Multi_Ant master (CSI over SPI)"
             up to 600 records/s per transceiver - plenty for 100 CSI/s with
             room to catch up after a burst or a resend.
 
+    config CSIL_CSI_SCALE_REQ
+        int "CSI scaling to request from the transceivers (-2 leave, -1 auto, 0-15 fixed shift)"
+        range -2 15
+        default -2
+        help
+            -2: don't request anything; each transceiver uses its own setting
+                (automatic unless set in its menuconfig).
+            -1: automatic - the chip scales each packet's CSI by its own power
+                of two, so |H| can jump by exactly 2x between packets.
+            0-15: fixed left shift, so every packet has the same scale. Too
+                large clips strong signals (watch `sat`), too small loses
+                resolution on weak ones.
+            Change it at run time with `scale` (e.g. `scale 4` or `scale T3 5`).
+
 endmenu
