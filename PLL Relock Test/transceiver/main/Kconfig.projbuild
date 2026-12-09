@@ -1,0 +1,30 @@
+menu "Multi_Ant PLL relock test"
+
+    config XCVR_NODE_ID
+        int "Transceiver number (1-4), 0 = name by MAC"
+        range 0 4
+        default 0
+        help
+            Shown in every output line as T1..T4. Leave at 0 to flash one image
+            onto every transceiver; each then names itself by the last 4 hex
+            digits of its MAC address. The PC tool labels the ports DUT and REF
+            itself, so 0 is fine for this test.
+
+    config CSIT_AUTO_CHANNEL
+        bool "Search channels 1-13 if the test AP isn't heard"
+        default n
+        help
+            Off for this test: every channel change re-locks the PLL, so an
+            automatic search during a run would look like a relock. The
+            transceiver stays on CSIT_CHANNEL (channel 6 by default).
+
+    config RELOCK_TX_POWER_QDBM
+        int "Maximum transmit power, in 0.25 dBm steps (8 = 2 dBm)"
+        range 8 84
+        default 8
+        help
+            Burst frames are sent at this power. The antennas are only ~6 cm
+            apart, so keep it low to avoid overloading the neighbouring
+            receivers. 8 is the lowest the ESP32-S3 accepts.
+
+endmenu

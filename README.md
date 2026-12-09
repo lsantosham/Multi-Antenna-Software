@@ -9,6 +9,7 @@ The software is built up in steps, one board feature at a time. Each folder is a
 | [`SPI Testing/`](SPI%20Testing/) | v1, passed on V1.1 hardware | Bring-up test of the main SPI bus (master ↔ 4 transceivers): shorts, chip-select isolation, clock sweep, turnaround and stress tests. |
 | [`CSI Testing/`](CSI%20Testing/) | v1, passed on V1.1 hardware | Checks each transceiver receives CSI correctly from an external ESP32-S3 test access point, plus a PC script to view all four live. |
 | [`CSI over SPI/`](CSI%20over%20SPI/) | v3: fixed CSI scaling option (v1 and v2 ran on V1.1 hardware; v3 tested on a PC only) | Combines the two: transceivers capture CSI, the master collects it over the SPI bus (with resends), and the PC monitors all four from the master's USB port only. v2 sends compact binary frames (HT-LTF only), so the USB link no longer drops CSI. v3 lets the master set a fixed CSI scale on the transceivers, and the PC tools undo the chip's 2x auto-scale jumps. Includes `csi_timeline.py`, a scrolling time view (waterfall) of every transceiver's CSI, live or from a saved log. |
+| [`PLL Relock Test/`](PLL%20Relock%20Test/) | v1, built and tested on a PC only; not yet run on hardware | First AoA step. Checks whether a transceiver keeps its PLL phase after it transmits and goes back to receiving, which two-pass self-calibration needs. Two antennas only (Transceiver-2 transmits, Transceiver-3 is the reference); the PC script runs the trials and gives a verdict. |
 
 Target hardware: Multi_Ant V1.1. Toolchain: ESP-IDF v5.3+.
 
