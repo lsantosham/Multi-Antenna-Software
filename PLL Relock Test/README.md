@@ -1,4 +1,4 @@
-> **AI disclosure:** This firmware, the test script and this document were written with AI assistance (Claude, Anthropic). The firmware compiles cleanly with ESP-IDF v5.3.2. The script was tested end to end on a PC against a simulated pair of transceivers on virtual serial ports, in three modes (bursts never, always and sometimes re-lock the PLL), and gave the right verdict in each. **Nothing here has run on V1.1 hardware yet.** The thresholds are starting points to adjust once you have real data.
+> **AI disclosure:** This firmware, the test script and this document were written with AI assistance (Claude, Anthropic). The firmware compiles cleanly with ESP-IDF v5.3.2. The script was tested end to end on a PC against a simulated pair of transceivers on virtual serial ports, in three modes (bursts never, always and sometimes re-lock the PLL), and gave the right verdict in each. **It ran on V1.1 hardware on 9 Dec 2026: both transmitting transceivers passed** (see [Results](#results-on-v11-9-dec-2026)). The thresholds are starting points; adjust them as more runs come in.
 
 # PLL Relock Test: does transmitting disturb a transceiver's PLL phase?
 
@@ -187,6 +187,35 @@ Every command also works from any serial terminal on the transceiver's USB port:
 | `channel <n>` | Fix the channel (`channel auto` turns the search back on; don't during a test) |
 | `restart` | Reboot |
 | `info` | Settings, including the transmit power in use |
+
+## Results on V1.1 (9 Dec 2026)
+
+**Verdict: NO RELOCK on both Transceiver-1 and Transceiver-2.** Transmitting and going back to receiving does not move either PLL's phase, so two-pass self-calibration is viable.
+
+Setup: two-antenna variant, Transceiver-3 (MAC ending `0cf8`) as the reference in both runs, CSI Testing AP on channel 6, default settings (20 bursts + 20 marks + 3 hops). Logs and plots are in [`results/`](results/); `python tools/relock_test.py --replay results/<file>.csv` reproduces each analysis.
+
+| | Transceiver-2 (`0c7c`) | Transceiver-1 (`0c8c`) |
+|---|---|---|
+| Log | `results/T2_relock_20261209_123008.csv` | `results/T1_relock_20261209_123834.csv` |
+| Largest burst phase change | 9.0° | 1.4° |
+| Burst mean / control (mark) mean | −0.5° / +0.3° | −0.4° / +0.25° |
+| Control RMS → threshold | 3.5° → 14.2° | 1.1° → 4.4° |
+| Channel hops that jumped (must) | 3/3 (−27° to +158°) | 3/3 (−169° to +170°) |
+| Burst frames heard by the reference | 200/200 | 200/200 |
+| RSSI, DUT / REF | −44 / −34 dBm | −43 / −40 dBm |
+| CSI saturation | 0 % | 0 % |
+
+| Transceiver-2 | Transceiver-1 |
+|---|---|
+| ![T2 result](results/T2_relock_20261209_123008.png) | ![T1 result](results/T1_relock_20261209_123834.png) |
+
+**Notes from the review:**
+
+- **Transceiver-2's run was noisier.** The phase wandered at around 35–47 s, during both bursts and marks, so it came from the surroundings (most likely movement), not the bursts. Its 14.2° threshold is therefore loose. A relock lands at a random phase, though, so 20 of them all landing within ±14° is effectively impossible. Re-run it with everything still if a tighter bound is wanted.
+- **No small systematic shift from transmitting.** In the cleaner Transceiver-1 run, bursts moved the phase by −0.4° on average against +0.25° for the controls. That's well below the ~5° phase error budget for calibration.
+- **Stray single packets** sit far from the main band in both runs. They don't affect the one-second averages. Transceiver-1 briefly reported 92–93 % reception and LLTF~HT around −11 dB (normally −23 dB) at about the same time. Worth watching, but not a PLL effect.
+- **Transceiver-1's log starts with a ~1 s settling transient** (phase from about −80° to +115°) before the first trial. It didn't affect the result. Worth understanding before calibration relies on the first second after boot.
+- **Not yet tested:** drift over a longer warm-up (runs were ~100 s just after start-up), and the restart control (the hops already show the test detects a relock).
 
 ## Troubleshooting
 
