@@ -1,0 +1,56 @@
+menu "Multi_Ant master (AoA)"
+
+    config CSIL_SPI_MHZ
+        int "SPI clock at boot (MHz)"
+        range 1 40
+        default 10
+        help
+            Pick something comfortably below the highest clean step your
+            SPI Testing sweep reported. Change at run time with `clock`.
+
+    config CSIL_POLL_HZ
+        int "Polls per second per transceiver"
+        range 10 1000
+        default 200
+        help
+            Each 1024-byte reply holds 3 HT20 records, so 200 polls/s can carry
+            up to 600 records/s per transceiver - plenty for 100 CSI/s with
+            room to catch up after a burst or a resend.
+
+    config CSIL_CSI_SCALE_REQ
+        int "CSI scaling to request from the transceivers (-2 leave, -1 auto, 0-15 fixed shift)"
+        range -2 15
+        default -2
+        help
+            -2: don't request anything; each transceiver uses its own setting
+                (automatic unless set in its menuconfig).
+            -1: automatic - the chip scales each packet's CSI by its own power
+                of two, so |H| can jump by exactly 2x between packets.
+            0-15: fixed left shift, so every packet has the same scale. Too
+                large clips strong signals (watch `sat`), too small loses
+                resolution on weak ones.
+            Change it at run time with `scale` (e.g. `scale 4` or `scale T3 5`).
+
+    config AOA_CAL_AUTO
+        bool "Calibrate automatically once all four transceivers are linked"
+        default y
+        help
+            Runs the two-pass calibration 3 s after all four transceivers
+            answer, and again 2 s after any of them restarts.
+
+    config AOA_CAL_PERIOD_S
+        int "Repeat the calibration every N seconds (0 = never)"
+        range 0 86400
+        default 120
+        help
+            Routine repeats remove slow thermal drift. Change at run time
+            with `cal every <s>`.
+
+    config AOA_CAL_FRAMES
+        int "Calibration frames per pass"
+        range 1 255
+        default 20
+        help
+            At 5 ms per frame, 20 frames take about 0.1 s per pass.
+
+endmenu
