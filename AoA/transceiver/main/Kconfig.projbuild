@@ -1,0 +1,48 @@
+menu "Multi_Ant transceiver (AoA)"
+
+    config XCVR_NODE_ID
+        int "Transceiver number (1-4), 0 = name by MAC"
+        range 0 4
+        default 0
+        help
+            Only used on this transceiver's own debug console. The master
+            names transceivers by chip select (T1..T4 = CS1..CS4) and checks
+            this number against it if you set it.
+
+    config XCVR_CSI_SHIFT
+        int "CSI scaling at boot: -1 = automatic, 0-15 = fixed left shift"
+        range -1 15
+        default -1
+        help
+            Automatic (-1, the ESP-IDF default) lets the chip scale each
+            packet's CSI by its own power of two, so |H| can jump by exactly
+            2x between packets. A fixed shift keeps every packet on the same
+            scale, but too large a shift clips strong signals (watch the
+            saturation figure) and too small loses resolution on weak ones.
+            The master can change this at run time (`scale` on its console).
+
+    config CSIT_AUTO_CHANNEL
+        bool "Search channels 1-13 if the test AP isn't heard"
+        default n
+        help
+            Off for AoA: every channel change re-locks the PLL at a new phase,
+            which invalidates the calibration. The transceiver stays on
+            CSIT_CHANNEL (6 by default).
+
+    config XCVR_CAL_TX_POWER_QDBM
+        int "Calibration transmit power, in 0.25 dBm steps (8 = 2 dBm)"
+        range 8 84
+        default 8
+        help
+            Calibration bursts go to receivers about 6 cm away: keep it low so
+            they don't overload. 8 is the lowest the ESP32-S3 accepts, and
+            what the PLL relock test used.
+
+    config XCVR_CAL_GAP_MS
+        int "Gap between calibration frames (ms)"
+        range 1 50
+        default 5
+        help
+            The PLL relock test used 5 ms. 20 frames then take about 0.1 s.
+
+endmenu

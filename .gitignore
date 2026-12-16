@@ -12,3 +12,4 @@ merged.bin
 .DS_Store
 *.swp
 __pycache__/
+.pytest_cache/

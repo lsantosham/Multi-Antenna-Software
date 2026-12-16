@@ -1,0 +1,12 @@
+{
+  "comment": "Antenna positions in cm: x to the right, y forward. Angle 0 = straight ahead, positive towards +x (T4's side). Default: a 1x4 line at half a wavelength (6.15 cm on channel 6). Edit to match the real mount. List only the transceivers that have antennas.",
+  "elements": {
+    "T1": [0.0, 0.0],
+    "T2": [6.15, 0.0],
+    "T3": [12.3, 0.0],
+    "T4": [18.45, 0.0]
+  },
+  "reference": "T3",
+  "channel": 6,
+  "mirror": false
+}
