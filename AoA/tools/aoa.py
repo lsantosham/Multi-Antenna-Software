@@ -109,8 +109,9 @@ def load_geometry(path):
         path = DEFAULT_ARRAY
     g = Geometry.load(path)
     if not g.max_spacing_ok():
-        print(f"warning: antennas more than half a wavelength ({g.wavelength_m * 50:.2f} cm) apart: "
-              "some angles will be ambiguous")
+        print(f"warning: antennas too far apart for this layout (line: over {g.wavelength_m * 50:.2f} cm; "
+              f"2-D: over {g.wavelength_m * 45:.2f} cm along x or y): some angles will show a false "
+              "peak as strong as the real one")
     return g
 
 
