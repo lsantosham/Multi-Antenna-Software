@@ -99,7 +99,7 @@ After that, every boot uses **w<sub>m</sub> = d<sub>t,m</sub> + K<sub>t,m</sub>*
 ## Setup
 
 1. **Flash.** Flash `prebuilt/transceiver_aoa_v1_merged.bin` onto all four transceivers (USB1–USB4; remember USB4 goes to Transceiver-3), and `prebuilt/master_aoa_v1_merged.bin` onto the master (USB6). Use `esptool.py --chip esp32s3 -p <PORT> write_flash 0x0 <file>`. The test AP keeps its `CSI Testing` firmware.
-2. **Antennas.** Mount the antennas rigidly and enter their positions in `tools/array.json`, in cm. The default is a 1×4 line at 6.15 cm (λ/2 on channel 6), left to right T1–T4. Any layout works as long as neighbours are no more than 6.15 cm apart. A 2×2 square gives full 360° coverage.
+2. **Antennas.** Mount the antennas rigidly and enter their positions in `tools/array.json`, in cm. The default is a 1×4 line at 6.15 cm (λ/2 on channel 6), left to right T1–T4. Along a straight line, neighbours must be no more than 6.15 cm apart. Farther apart, some angles show a false peak as strong as the real one. A 2×2 square covers the full 360°, but only with sides of about 5 cm (0.4 λ) or less. At exactly 6.15 cm, front and back look identical near the square's axes. The antennas mounted straight on the V1.1 board's SMA connectors form a 9.0 × 3.0 cm rectangle. That's too wide: angles are only unambiguous within about ±20° of straight ahead.
 3. **Install:** `pip install -r tools/requirements.txt`.
 4. **Measure the constants once.** Put the AP straight in front of the array (0°), at least 2 m away, with clear line of sight, and keep everything still. Then run:
    ```

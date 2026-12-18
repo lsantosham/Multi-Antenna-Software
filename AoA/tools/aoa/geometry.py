@@ -98,10 +98,23 @@ class Geometry:
         return np.angle(self.steering([theta_deg])[:, 0])
 
     def max_spacing_ok(self):
-        """True if no two neighbours are more than half a wavelength apart along x
-        (otherwise some angles are ambiguous: grating lobes)."""
-        xs = np.sort(self.pos_m[:, 0])
-        return bool(np.all(np.diff(xs) <= self.wavelength_m / 2 * 1.02)) if len(xs) > 1 else True
+        """False if the layout will show false peaks (grating lobes) as strong
+        as the real one at some angles.
+
+        Line along x: neighbours at most half a wavelength apart.
+        2-D layout (scanned over 360 deg): gaps along both x and y must stay
+        below about 0.45 wavelength. A square at exactly half a wavelength
+        can't tell front from back near its axes; ~0.4 wavelength (5 cm on
+        channel 6) is safe."""
+        lim_line, lim_2d = self.wavelength_m / 2 * 1.02, self.wavelength_m * 0.45
+
+        def gaps(v):
+            u = np.unique(np.round(v, 4))
+            return np.diff(u) if len(u) > 1 else np.zeros(0)
+        gx, gy = gaps(self.pos_m[:, 0]), gaps(self.pos_m[:, 1])
+        if np.ptp(self.pos_m[:, 1]) < 1e-6:
+            return bool(np.all(gx <= lim_line))
+        return bool(np.all(gx <= lim_2d) and np.all(gy <= lim_2d))
 
     def to_dict(self):
         return {
